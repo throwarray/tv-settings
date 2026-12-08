@@ -1,25 +1,40 @@
 package com.tvsettings.app;
 
 import android.os.SystemClock;
+import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.MotionEvent;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.PrintStream;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 
 /**
- * The accessibility cursor's pointer as a long-running process. ShellBinder starts it once through Shizuku's shell
- * (app_process, this APK on the classpath), writes one command per line and reads "ok" or "fail" for each.
- * It injects touch events the way `input motionevent` does, so presses, drags and swipes behave the same.
+ * The accessibility cursor's pointer, as a daemon of its own. Shizuku starts it once (app_process, this APK on the
+ * classpath, setsid like remapd); after that it keeps running without Shizuku. It listens on a loopback port and
+ * serves one client at a time, which must send the secret token first. It exits after a few idle minutes, and the app
+ * starts it again when it needs it.
+ *
+ * It injects touch events the way `input motionevent` does, so presses, drags and swipes behave the same. One
+ * command per line, one "ok" or "fail" back:
  *   D x y               press at x, y          M x y   move (the press stays down)
  *   U x y               release at x, y        C x y   press and release at x, y
  *   S x1 y1 x2 y2 ms    swipe, interpolated here
  *   X                   exit
+ * Started as: PointerInjector serve PORT TOKEN
  */
 public final class PointerInjector {
     private static final int INJECT_ASYNC = 0;
     private static final long FRAME_MS = 16;
+    private static final long IDLE_MS = 5 * 60 * 1000L;
+    private static final int AUTH_TIMEOUT_MS = 3000;
+    private static final int READ_TIMEOUT_MS = 30000;
 
     private final Object inputManager;
     private final Method inject;
@@ -34,7 +49,20 @@ public final class PointerInjector {
     private boolean send(int action, int x, int y) {
         long now = SystemClock.uptimeMillis();
         if (action == MotionEvent.ACTION_DOWN) downTime = now;
-        MotionEvent ev = MotionEvent.obtain(downTime, now, action, x, y, 0);
+        // A touch needs its source: without SOURCE_TOUCHSCREEN the system drops the event, so the UI never sees the
+        // press (movement alone still reaches the cursor). One finger, at x, y.
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+        coords[0] = new MotionEvent.PointerCoords();
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = 1f;
+        coords[0].size = 1f;
+        MotionEvent ev = MotionEvent.obtain(downTime, now, action, 1, props, coords, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0);
         try {
             return Boolean.TRUE.equals(inject.invoke(inputManager, ev, INJECT_ASYNC));
         } catch (Exception e) {
@@ -75,25 +103,56 @@ public final class PointerInjector {
         }
     }
 
-    public static void main(String[] args) throws Exception {
-        PointerInjector p = new PointerInjector();
-        BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
-        System.out.println("READY");
-        System.out.flush();
-        String line;
-        while ((line = in.readLine()) != null) {
-            String trimmed = line.trim();
-            if (trimmed.isEmpty()) continue;
-            if (trimmed.equals("X")) return;
-            String[] t = trimmed.split("\\s+");
-            boolean ok;
+    // Serves clients until asked to exit or idle for IDLE_MS
+    private static void serve(PointerInjector p, int port, String token) throws Exception {
+        ServerSocket server = new ServerSocket(port, 1, InetAddress.getByName("127.0.0.1"));
+        server.setSoTimeout(30000);
+        long last = SystemClock.uptimeMillis();
+        while (SystemClock.uptimeMillis() - last < IDLE_MS) {
+            Socket accepted;
             try {
-                ok = run(p, t);
-            } catch (Exception e) {
-                ok = false;
+                accepted = server.accept();
+            } catch (SocketTimeoutException e) {
+                continue;
             }
-            System.out.println(ok ? "ok" : "fail");
-            System.out.flush();
+            last = SystemClock.uptimeMillis();
+            try (Socket client = accepted) {
+                client.setTcpNoDelay(true);
+                client.setSoTimeout(AUTH_TIMEOUT_MS);
+                BufferedReader in = new BufferedReader(new InputStreamReader(client.getInputStream()));
+                PrintStream out = new PrintStream(client.getOutputStream(), true);
+                if (!token.equals(in.readLine())) continue;   // not our app: drop it
+                client.setSoTimeout(READ_TIMEOUT_MS);
+                out.println("READY");
+                while (true) {
+                    String line;
+                    try {
+                        line = in.readLine();
+                    } catch (SocketTimeoutException e) {
+                        if (SystemClock.uptimeMillis() - last >= IDLE_MS) return;
+                        continue;
+                    }
+                    if (line == null) break;
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    if (trimmed.equals("X")) return;
+                    last = SystemClock.uptimeMillis();
+                    boolean ok;
+                    try {
+                        ok = run(p, trimmed.split("\\s+"));
+                    } catch (Exception e) {
+                        ok = false;
+                    }
+                    out.println(ok ? "ok" : "fail");
+                }
+            } catch (IOException ignored) {
+                // a client that went away or never sent the token: wait for the next one
+            }
         }
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length < 3 || !args[0].equals("serve")) return;
+        serve(new PointerInjector(), Integer.parseInt(args[1]), args[2]);
     }
 }

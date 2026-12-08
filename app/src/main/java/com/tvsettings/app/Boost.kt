@@ -19,6 +19,7 @@ object BoostList {
     }
 
     // Force-stops the listed apps, and any running app whose background run is set to ignore
+    // A trim alone leaves background apps alive; stopping them is what frees them (their services go with them)
     fun killCommands(listed: Collection<String>, running: Collection<String>): List<String> =
-        listed.map { Shell.Cmd.forceStop(it) } + running.map { Shell.Cmd.forceStopIfBackgroundIgnored(it) }
+        (listed + running).map { Shell.Cmd.forceStop(it) }
 }

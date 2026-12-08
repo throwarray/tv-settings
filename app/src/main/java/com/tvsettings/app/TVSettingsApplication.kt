@@ -9,6 +9,7 @@ import rikka.shizuku.ShizukuProvider
 class TVSettingsApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        AppLog.init(this)
         ShizukuProvider.enableMultiProcessSupport(true)
         ShizukuManager.init(this)
         KeepAlive.sync(this)

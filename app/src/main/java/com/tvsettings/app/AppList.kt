@@ -3,7 +3,6 @@ package com.tvsettings.app
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.util.LruCache
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -44,7 +43,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -54,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.Color
 
 // ---------- Skeletons ----------
 
@@ -102,15 +101,13 @@ fun DetailSkeleton(modifier: Modifier = Modifier) {
 
 // ---------- App icons (small bitmaps, LRU-cached, only loaded for visible rows) ----------
 
-private val iconCache = LruCache<String, ImageBitmap>(128)
-
-private fun loadAppIcon(context: Context, packageName: String): ImageBitmap? = try {
+private fun loadAppIcon(context: Context, packageName: String): Bitmap? = try {
     val drawable = context.packageManager.getApplicationIcon(packageName)
     val px = 64
     val bitmap = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
     drawable.setBounds(0, 0, px, px)
     drawable.draw(Canvas(bitmap))
-    bitmap.asImageBitmap().also { iconCache.put(packageName, it) }
+    bitmap.also { IconCache.put("app:$packageName", it) }
 } catch (_: Throwable) {
     null
 }
@@ -118,8 +115,8 @@ private fun loadAppIcon(context: Context, packageName: String): ImageBitmap? = t
 @Composable
 fun AppIcon(packageName: String, size: Dp) {
     val context = LocalContext.current
-    val icon by produceState<ImageBitmap?>(initialValue = iconCache.get(packageName), packageName) {
-        if (value == null) value = onIo { loadAppIcon(context, packageName) }
+    val icon by produceState<ImageBitmap?>(initialValue = IconCache.image("app:$packageName"), packageName) {
+        if (value == null) value = onIo { loadAppIcon(context, packageName)?.asImageBitmap() }
     }
     val shape = RoundedCornerShape(6.dp)
     val bitmap = icon
@@ -167,7 +164,8 @@ fun AppListRow(app: AppRecord, selected: Boolean, onSelect: () -> Unit, onFocus:
             Spacer(modifier = Modifier.width(16.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    app.appName, color = Oled.textPrimary, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold,
+                    app.appName,
+                    color = Oled.textPrimary, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.Normal,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
                 Text(

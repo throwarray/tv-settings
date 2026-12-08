@@ -7,27 +7,38 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import android.content.Intent
 
 /** Picks mock-location coordinates on an OpenStreetMap map. Leaflet is loaded from unpkg. */
 class MapPickerActivity : ComponentActivity() {
+    private var web: WebView? = null
+
+    // A WebView outlives its activity unless it is destroyed here
+    override fun onDestroy() {
+        web?.apply { stopLoading(); (parent as? android.view.ViewGroup)?.removeView(this); destroy() }
+        web = null
+        super.onDestroy()
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val (lat, lon) = MockLocation.coordinates(this)
-        val web = WebView(this)
-        web.settings.javaScriptEnabled = true
-        web.webViewClient = WebViewClient()
-        web.addJavascriptInterface(Bridge(), "Android")
-        web.loadDataWithBaseURL("https://tvsettings.local/", page(lat, lon), "text/html", "utf-8", null)
-        setContentView(web)
+        val (lat, lon) = Weather.mapStart(this)
+        val view = WebView(this)
+        web = view
+        view.settings.javaScriptEnabled = true
+        view.webViewClient = WebViewClient()
+        view.addJavascriptInterface(Bridge(), "Android")
+        view.loadDataWithBaseURL("https://tvsettings.local/", page(lat, lon), "text/html", "utf-8", null)
+        setContentView(view)
     }
 
     private inner class Bridge {
         @JavascriptInterface
         fun pick(lat: Double, lon: Double) {
-            MockLocation.setCoordinates(this@MapPickerActivity, lat, lon)
+            // the app that asked writes the setting; this process only returns the point
             runOnUiThread {
-                setResult(Activity.RESULT_OK)
+                setResult(Activity.RESULT_OK, Intent().putExtra("lat", lat).putExtra("lon", lon))
                 finish()
             }
         }

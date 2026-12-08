@@ -14,7 +14,7 @@ object PermissionNotes {
     )
 
     /** Shown for information only: the toggle is not offered. */
-    private val FIXED = setOf("RECEIVER_NOT_EXPORTED", "RECEIVER_EXPORTED")
+    private val FIXED = setOf("RECEIVER_NOT_EXPORTED", "DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION", "RECEIVER_EXPORTED")
 
     fun note(context: Context, name: String): String? = NOTES[name.substringAfterLast('.')]?.let { context.getString(it) }
 

@@ -1,7 +1,10 @@
 package com.tvsettings.app
 
 import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -30,14 +33,19 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
-/** Network, VPN and Bluetooth state. The network callbacks update it at once; a slow poll backs them up. */
+/** Network, VPN and Bluetooth state. Callbacks update it as it changes; a slow poll backs them up. */
 class DeviceStatus(val network: Boolean, val vpn: Boolean, val bluetooth: Boolean)
 
 fun readDeviceStatus(context: Context): DeviceStatus {
     val cm = context.getSystemService(ConnectivityManager::class.java)
-    val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-    val network = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-    val vpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    // a real link only: a VPN network (a tun VPN stays up with Wi-Fi off) is not a connection
+    val network = cm?.allNetworks?.any {
+        val caps = cm.getNetworkCapabilities(it)
+        caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    } == true
+    // any network with a VPN transport: a split-tunnel VPN is not the default network
+    val vpn = cm?.allNetworks?.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true } == true
     val bluetooth = runCatching { BluetoothAdapter.getDefaultAdapter()?.isEnabled == true }.getOrDefault(false)
     return DeviceStatus(network, vpn, bluetooth)
 }
@@ -49,13 +57,31 @@ fun StatusBar(context: Context) {
         val cm = context.getSystemService(ConnectivityManager::class.java)
         val main = Handler(Looper.getMainLooper())
         val refresh: () -> Unit = { main.post { status = readDeviceStatus(context) } }
-        val callback = object : ConnectivityManager.NetworkCallback() {
+        val defaultCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) { refresh() }
             override fun onLost(network: Network) { refresh() }
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) { refresh() }
         }
-        runCatching { cm?.registerNetworkCallback(NetworkRequest.Builder().build(), callback) }
-        onDispose { runCatching { cm?.unregisterNetworkCallback(callback) } }
+        val vpnCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { refresh() }
+            override fun onLost(network: Network) { refresh() }
+        }
+        val vpnRequest = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val linkRequest = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+        runCatching { cm?.registerNetworkCallback(linkRequest, defaultCallback) }
+        runCatching { cm?.registerNetworkCallback(vpnRequest, vpnCallback) }
+        val bluetooth = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) { refresh() }
+        }
+        runCatching { context.registerReceiver(bluetooth, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)) }
+        onDispose {
+            runCatching { cm?.unregisterNetworkCallback(defaultCallback) }
+            runCatching { cm?.unregisterNetworkCallback(vpnCallback) }
+            runCatching { context.unregisterReceiver(bluetooth) }
+        }
     }
     LaunchedEffect(Unit) {
         while (true) {

@@ -114,6 +114,8 @@ fun TVSettingsScreen() {
     var userPicked by remember { mutableStateOf(false) }
     var settled by remember { mutableStateOf(false) }
     // The ranking behind the CPU and RAM sorts is frozen, so rows never reorder under the cursor.
+    val netContext = LocalContext.current
+    var netUsage by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var rankUsage by remember { mutableStateOf<UsageSnapshot?>(null) }
     var filter by remember { mutableStateOf(AppFilter.ALL) }
     var sort by remember { mutableStateOf(AppSort.RAM) }
@@ -148,13 +150,13 @@ fun TVSettingsScreen() {
                 }
             }.sortedWith(
                 (when (sort) {
-                    AppSort.CPU -> compareByDescending<AppRecord> { it.packageName in rankActive && it.isEnabled }.thenByDescending {
+                    AppSort.CPU -> compareByDescending<AppRecord> {
                         rankUsage?.perPackage?.get(it.packageName)?.cpuPercent?.takeIf(Float::isFinite) ?: 0f
                     }.thenByDescending {
                         rankUsage?.perPackage?.get(it.packageName)?.rssKb ?: 0L
                     }
-                    AppSort.RAM -> compareByDescending<AppRecord> { it.packageName in rankActive && it.isEnabled }
-                        .thenByDescending { rankUsage?.perPackage?.get(it.packageName)?.rssKb ?: 0L }
+                    AppSort.RAM -> compareByDescending<AppRecord> { rankUsage?.perPackage?.get(it.packageName)?.rssKb ?: 0L }
+                    AppSort.NETWORK -> compareByDescending<AppRecord> { netUsage[it.packageName] ?: 0L }
                     AppSort.ACTIVE -> compareByDescending<AppRecord> { it.packageName in rankActive && it.isEnabled }
                     else -> sort.comparator
                     }).thenBy { it.appName.lowercase() }.thenBy { it.packageName }
@@ -168,6 +170,7 @@ fun TVSettingsScreen() {
     LaunchedEffect(loading, filter, sort, sortAscending, query, AppEvents.reloadTick) {
         if (loading) return@LaunchedEffect
         rankUsage = UsageFeed.snapshot
+        if (sort == AppSort.NETWORK) netUsage = onIo { NetUsage.weekByPackage(netContext) }
         rankActive = apps.filter { it.isActive }.mapTo(HashSet()) { it.packageName }
         userPicked = false
         appListState.scrollToItem(0)
@@ -193,13 +196,18 @@ fun TVSettingsScreen() {
     }
 
     // Retakes the ranking while the list is still: never during a scroll, and the first visible row stays where it is.
-    suspend fun refreshRanking() {
+    suspend fun refreshRanking(refreshRunning: Boolean = false) {
         do {
             snapshotFlow { appListState.isScrollInProgress }.first { !it }
             delay(400)
         } while (appListState.isScrollInProgress)
         val anchor = visibleApps.getOrNull(appListState.firstVisibleItemIndex)?.packageName
         val offset = appListState.firstVisibleItemScrollOffset
+        // the running state first: an app that was just ended must not sort as still running
+        if (refreshRunning && !loading && shizukuState == ShizukuManager.State.READY) {
+            val running = onIo { AppActionController.runningPackages() } + (UsageFeed.snapshot?.perPackage?.keys ?: emptySet())
+            apps.forEach { it.isActive = it.packageName in running }
+        }
         rankRefresh = true
         rankUsage = UsageFeed.snapshot
         rankActive = apps.filter { it.isActive }.mapTo(HashSet()) { it.packageName }
@@ -223,8 +231,8 @@ fun TVSettingsScreen() {
     // An app was ended, disabled or enabled: show it now, as soon as the list is still.
     LaunchedEffect(AppEvents.activeTick) {
         if (!loading && AppEvents.activeTick > 0) {
-            delay(400)   // the running state is re-read first
-            refreshRanking()
+            delay(400)
+            refreshRanking(refreshRunning = true)
         }
     }
 

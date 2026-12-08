@@ -5,8 +5,9 @@ import android.content.Context
 // One remote mouse, two engines.
 // Remap: remapd holds the remote and draws a pointer through a uinput or uhid device it creates. Shizuku starts it.
 // Accessibility: our overlay cursor. The arrows and Play reach it because remapd forwards the keys it doesn't map.
-// Moving and clicking go through a persistent pointer injector in Shizuku's shell (see PointerPipe).
+// Moving and clicking go through the pointer daemon: started through Shizuku, then running on its own (see PointerPipe).
 object MouseBackend {
+    const val OFF = "off"
     const val AUTO = "auto"
     const val REMAP = "remap"
     const val ACCESSIBILITY = "accessibility"
@@ -26,15 +27,17 @@ object MouseBackend {
     }
 
     private fun hidAvailable(): Boolean =
-        ShizukuManager.isReady && ShizukuManager.exec("[ -w /dev/uinput ] || [ -w /dev/uhid ]").ok
+        ShizukuManager.isReady && Shell.hidWritable().ok
 
     // Blocking. False, with lastError set, when the chosen engine can't run.
     fun setEnabled(context: Context, on: Boolean): Boolean {
         lastError = ""
         if (!on) {
+            overlayServiceInstance?.cursorOffFromApp()
             OverlayPrefs.setMouse(context, false)
             RemapEngine.clearMouse(context)
             RemapEngine.sync(context)
+            PointerPipe.stop()
             return true
         }
         if (resolve(context) == REMAP) {
@@ -57,12 +60,27 @@ object MouseBackend {
 
     // Switches the engine. A mouse that is on moves to the new one. The Play/Pause toggle follows the backend too.
     fun changeBackend(context: Context, backend: String): Boolean {
+        // the accessibility cursor leaves the screen when remap takes over
+        if (backend == REMAP) overlayServiceInstance?.cursorOffFromApp()
         val on = enabled(context)
         OverlayPrefs.setBackend(context, backend)
         RemapEngine.updateRules(context, OverlayPrefs.homeLaunchTarget(context))
         if (!on) return true
         setEnabled(context, false)
         return setEnabled(context, true)
+    }
+
+    // The built-in remapper switched on or off. Stopping remapd also stops a remap mouse, so that mouse moves to the
+    // accessibility cursor: the remote keeps working, and the cursor moves and taps without Shizuku.
+    fun remapperChanged(context: Context, on: Boolean) {
+        val remapMouse = RemapEngine.mouseOn(context)
+        RemapEngine.setRemapperOn(context, on)
+        AppLog.d("remapper", if (on) "on" else "off")
+        if (!on && remapMouse) {
+            RemapEngine.clearMouse(context)
+            val started = OverlayPrefs.setMouse(context, true)
+            AppLog.d("mouse", if (started) "moved to the accessibility cursor" else "accessibility cursor didn't start")
+        }
     }
 
     // One speed for both engines (OverlayPrefs.speedPercent): the cursor's step and remapd's steps

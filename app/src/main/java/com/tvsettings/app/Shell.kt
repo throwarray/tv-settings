@@ -14,7 +14,9 @@ object Shell {
     private fun checked(vararg parts: String, command: () -> String): ShellResult =
         if (safe(*parts)) exec(command()) else UNSAFE
 
-    fun exec(command: String): ShellResult = ShizukuManager.exec(command)
+    fun exec(command: String): ShellResult = ShizukuManager.exec(command).also {
+        if (!it.ok) AppLog.d("shell", "failed: " + command.take(100) + " -> " + it.output.take(160))
+    }
 
     // ---- several commands in one run ----
 
@@ -42,28 +44,6 @@ object Shell {
         fun idleWhitelist(pkg: String, add: Boolean) = if (Shell.safe(pkg)) "cmd deviceidle whitelist ${if (add) "+" else "-"}$pkg" else NOOP
         fun clearCache(pkg: String) = if (Shell.safe(pkg)) "pm clear --cache-only $pkg" else NOOP
         fun clearExternalCache(pkg: String) = if (Shell.safe(pkg)) "rm -rf /sdcard/Android/data/$pkg/cache/*" else NOOP
-        /** The reference's firewall: its own OUTPUT chain, set up once (iptables and ip6tables) */
-        fun iptablesSetup() = "for t in iptables ip6tables; do \$t -N tvsettings_block 2>/dev/null; \$t -C OUTPUT -j tvsettings_block 2>/dev/null || \$t -I OUTPUT -j tvsettings_block; done"
-
-        /** One uid's traffic dropped, or allowed again */
-        fun iptablesRule(uid: Int, blocked: Boolean): String {
-            val rule = "-m owner --uid-owner $uid -j DROP"
-            return if (blocked)
-                "for t in iptables ip6tables; do \$t -D tvsettings_block $rule 2>/dev/null; \$t -A tvsettings_block $rule; done"
-            else
-                "for t in iptables ip6tables; do \$t -D tvsettings_block $rule 2>/dev/null; done; true"
-        }
-
-        /** Earlier Android (and the fallback): netpolicy's background restriction for a uid. Foreground traffic is not affected. */
-        fun netRestrict(uid: Int, on: Boolean) = "cmd netpolicy ${if (on) "add" else "remove"} restrict-background-blacklist $uid"
-
-        /** Android 13+: the connectivity firewall's third chain, which package networking uses */
-        fun chain3(on: Boolean) = "cmd connectivity set-chain3-enabled $on"
-
-        /** Android 13+: all networking of one package */
-        fun packageNetworking(pkg: String, enabled: Boolean) =
-            if (Shell.safe(pkg)) "cmd connectivity set-package-networking-enabled $enabled $pkg" else NOOP
-
         /** Background data for a uid: netpolicy's background restriction (foreground traffic is not affected) */
         fun suspend(pkg: String, on: Boolean) = if (Shell.safe(pkg)) "pm ${if (on) "suspend" else "unsuspend"} --user 0 $pkg" else NOOP
         fun setEnabled(pkg: String, enabled: Boolean) =
@@ -84,6 +64,8 @@ object Shell {
     fun id() = exec("id")
 
     fun copy(src: String, dest: String) = exec("cp ${quote(src)} ${quote(dest)}")
+
+    fun removeFile(path: String) = exec("rm -f ${quote(path)}")
 
     fun listDir(path: String) = exec("ls -1Ap ${quote(path)} 2>/dev/null")
 
@@ -129,7 +111,7 @@ object Shell {
     // Starts an activity as the shell, which can open ones that aren't exported. The names are checked and quoted
     // (class names may contain $), never passed through as typed.
     fun startActivity(pkg: String, cls: String): ShellResult =
-        ShellText.component("$pkg/$cls")?.let { exec("am start -n $it") } ?: UNSAFE
+        startComponent("$pkg/$cls")
 
     // settings
     fun settingsGet(table: String, key: String): String? {
@@ -168,6 +150,18 @@ object Shell {
 
     fun processNames() = exec("ps -A -o NAME")
 
+    // can the shell create a HID device (the remap pointer needs one)
+    fun hidWritable() = exec("[ -w /dev/uinput ] || [ -w /dev/uhid ]")
+
+    // am start for one activity, flattened as pkg/class
+    fun startComponent(component: String) = ShellText.component(component)?.let { exec("am start -n $it") } ?: UNSAFE
+
+    // Turns Bluetooth on or off with the svc shell command, as Wi-Fi is switched
+    fun bluetooth(enabled: Boolean): ShellResult {
+        val verb = if (enabled) "enable" else "disable"
+        return exec("cmd bluetooth_manager $verb || svc bluetooth $verb")
+    }
+
     fun dumpsys(service: String, vararg args: String) =
         checked(service, *args) { (listOf("dumpsys", service) + args).joinToString(" ") }
 
@@ -199,4 +193,16 @@ object Shell {
     fun motion(action: String, x: Int, y: Int) = exec("input motionevent $action $x $y")
 
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) = exec("input swipe $x1 $y1 $x2 $y2 $durationMs")
+
+    // The pointer daemon (PointerInjector): started once with setsid, like remapd, so it outlives this call and Shizuku
+    fun startPointerDaemon(apk: String, port: Int, token: String): ShellResult {
+        val run = "app_process /system/bin --nice-name=tvsettings_pointer com.tvsettings.app.PointerInjector serve $port $token"
+        return exec(
+            "unset LD_LIBRARY_PATH LD_PRELOAD; export CLASSPATH=${ShellText.quote(apk)} PATH=/system/bin:/system/xbin:/vendor/bin:\$PATH; " +
+                "( setsid $run || $run ) </dev/null >/dev/null 2>&1 &"
+        )
+    }
+
+    // One key press, by key code
+    fun keyEvent(code: Int) = exec("input keyevent $code")
 }

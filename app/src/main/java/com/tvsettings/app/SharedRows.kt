@@ -51,6 +51,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -66,10 +68,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.RowScope
 
 // ---------- Shared rows and buttons ----------
 
@@ -94,7 +98,7 @@ fun busyPulse(): Float {
 }
 
 @Composable
-fun ActionRow(label: String, icon: ImageVector, enabled: Boolean = true, subtitle: String? = null, busy: Boolean = false, onClick: () -> Unit) {
+fun ActionRow(label: String, icon: ImageVector, enabled: Boolean = true, subtitle: String? = null, busy: Boolean = false, focusRequester: FocusRequester? = null, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val pulse = busyPulse()
@@ -102,6 +106,7 @@ fun ActionRow(label: String, icon: ImageVector, enabled: Boolean = true, subtitl
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .background(if (focused) Oled.rowFocused else Color.Transparent, shape)
             .alpha(if (busy) pulse else 1f)
             .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
@@ -130,59 +135,45 @@ fun ActionRow(label: String, icon: ImageVector, enabled: Boolean = true, subtitl
 class QuickAction(val label: String, val icon: ImageVector, val enabled: Boolean = true, val onClick: () -> Unit)
 
 /** Actions side by side, each with its icon over its label. */
+// focusRestorer is still experimental in Compose UI
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun QuickActionRow(actions: List<QuickAction>) {
+    val requesters = remember(actions.size) { List(actions.size) { FocusRequester() } }
+    // coming in from above lands on the second action, as Actions always has; the first enabled one if that is disabled
+    val entry = if (actions.getOrNull(1)?.enabled == true) 1 else actions.indexOfFirst { it.enabled }.coerceAtLeast(0)
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 3.dp)
+            .focusRestorer { requesters.getOrElse(entry) { FocusRequester.Default } },
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        actions.forEach { action ->
+        actions.forEachIndexed { index, action ->
             val interaction = remember { MutableInteractionSource() }
             val focused by interaction.collectIsFocusedAsState()
             val shape = RoundedCornerShape(8.dp)
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .background(if (focused) Oled.rowFocused else Color.Transparent, shape)
-                    .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
+                    .focusRequester(requesters[index])
+                    .background(Oled.row, shape)
+                    .focusFrame(focused, shape)
                     .keyDownClick(action.enabled) { action.onClick() }
                     .clickable(enabled = action.enabled, interactionSource = interaction, indication = null) { action.onClick() }
-                    .padding(vertical = 4.dp)
+                    .padding(horizontal = 4.dp, vertical = 6.dp)
                     .alpha(if (action.enabled) 1f else 0.5f),
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Box(
-                    modifier = Modifier.size(width = 52.dp, height = 32.dp).background(Oled.row, RoundedCornerShape(8.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(imageVector = action.icon, contentDescription = null, tint = Oled.textPrimary, modifier = Modifier.size(12.dp))
-                }
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(action.label, color = Oled.textPrimary, fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1)
+                Icon(imageVector = action.icon, contentDescription = null, tint = Oled.textPrimary, modifier = Modifier.size(20.dp))
+                Text(
+                    action.label, color = Oled.textPrimary, fontSize = 9.sp, lineHeight = 11.sp,
+                    maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
-}
-
-data class ToggleSpec(
-    val id: String,
-    @StringRes val titleRes: Int,
-    val checked: Boolean,
-    @StringRes val subtitleRes: Int? = null,
-    val subtitle: String? = null,
-    val enabled: Boolean = true,
-    val onToggle: (Boolean) -> Unit,
-)
-
-@Composable
-fun ToggleRow(setting: ToggleSpec) {
-    ToggleRow(
-        label = stringResource(setting.titleRes),
-        checked = setting.checked,
-        subtitle = setting.subtitleRes?.let { stringResource(it) } ?: setting.subtitle,
-        enabled = setting.enabled,
-        onCheckedChange = setting.onToggle,
-    )
 }
 
 @Composable
@@ -201,8 +192,7 @@ fun ToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(if (focused) Oled.rowFocused else Color.Transparent, shape)
-            .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
+            .focusFrame(focused, shape)
             .then(if (!enabled && focusableWhenDisabled) Modifier.focusable(interactionSource = interaction) else Modifier)
             .keyDownClick(enabled) { onCheckedChange(!checked) }
             .then(if (focusDown != null) Modifier.focusProperties { down = focusDown } else Modifier)
@@ -253,8 +243,7 @@ fun MenuOption(text: String, selected: Boolean, onClick: () -> Unit) {
         onClick = onClick,
         modifier = Modifier
             .padding(horizontal = 4.dp, vertical = 1.dp)
-            .background(if (focused) Oled.rowFocused else if (selected) Oled.selected else Color.Transparent, shape)
-            .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
+            .focusFrame(focused, shape, if (selected) Oled.selected else Color.Transparent)
             .keyDownClick { onClick() },
         interactionSource = interaction,
     )
@@ -262,12 +251,15 @@ fun MenuOption(text: String, selected: Boolean, onClick: () -> Unit) {
 
 @Composable
 fun DropdownRow(
-    label: String,
+    label: String?,
     options: List<Pair<String, String>>,
     selectedId: String,
     subtitle: String? = null,
     enabled: Boolean = true,
     focusDown: FocusRequester? = null,
+    modifier: Modifier = Modifier,
+    focusableWhenDisabled: Boolean = false,
+    focusRequester: FocusRequester? = null,
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -276,24 +268,27 @@ fun DropdownRow(
     val shape = RoundedCornerShape(8.dp)
     val valueText = options.firstOrNull { it.first == selectedId }?.second ?: selectedId
 
-    Box(modifier = Modifier.fillMaxWidth()) {
+    Box(modifier = if (label == null) modifier else modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .background(if (focused) Oled.rowFocused else Color.Transparent, shape)
-                .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
+                .then(if (label != null) Modifier.fillMaxWidth() else Modifier)
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                .focusFrame(focused, shape)
                 .then(if (focusDown != null) Modifier.focusProperties { down = focusDown } else Modifier)
+                .then(if (!enabled && focusableWhenDisabled) Modifier.focusable(interactionSource = interaction) else Modifier)
                 .keyDownClick(enabled) { expanded = true }
                 .clickable(enabled = enabled, interactionSource = interaction, indication = null) { expanded = true }
-                .padding(horizontal = 10.dp, vertical = 3.dp)
+                .padding(horizontal = if (label == null) 0.dp else 10.dp, vertical = if (label == null) 0.dp else 3.dp)
                 .alpha(if (enabled) 1f else 0.5f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(modifier = Modifier.weight(1f, fill = false).widthIn(max = Dimens.textMaxWidth).padding(end = 8.dp)) {
-                Text(label, color = Oled.textPrimary, fontSize = 12.sp, lineHeight = 14.sp)
-                if (subtitle != null) {
-                    Text(subtitle, color = Oled.textSecondary, fontSize = 10.sp, lineHeight = 12.sp)
+            if (label != null) {
+                Column(modifier = Modifier.weight(1f, fill = false).widthIn(max = Dimens.textMaxWidth).padding(end = 8.dp)) {
+                    Text(label, color = Oled.textPrimary, fontSize = 12.sp, lineHeight = 14.sp)
+                    if (subtitle != null) {
+                        Text(subtitle, color = Oled.textSecondary, fontSize = 10.sp, lineHeight = 12.sp)
+                    }
                 }
             }
             Box(
@@ -342,8 +337,7 @@ fun CompactDropdown(
     Box(
         modifier = modifier
             .height(32.dp)
-            .background(if (focused) Oled.rowFocused else Oled.row, shape)
-            .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
+            .focusFrame(focused, shape, Oled.row)
             .keyDownClick { expanded = true }
             .clickable(interactionSource = interaction, indication = null) { expanded = true }
             .padding(horizontal = 8.dp),
@@ -381,8 +375,7 @@ fun CompactIconButton(
     Box(
         modifier = modifier
             .size(32.dp)
-            .background(if (focused) Oled.rowFocused else container, shape)
-            .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
+            .focusFrame(focused, shape, container)
             .keyDownClick { onClick() }
             .clickable(interactionSource = interaction, indication = null) { onClick() },
         contentAlignment = Alignment.Center
@@ -435,8 +428,7 @@ fun CompactTextButton(label: String, description: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .size(32.dp)
-            .background(if (focused) Oled.rowFocused else Oled.row, shape)
-            .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
+            .focusFrame(focused, shape, Oled.row)
             .keyDownClick { onClick() }
             .clickable(interactionSource = interaction, indication = null) { onClick() }
             .semantics { contentDescription = description },
@@ -451,26 +443,26 @@ fun memAvailableKb(): Long =
     Regex("""MemAvailable:\s+(\d+)""").find(Shell.meminfo().output)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
 
 @Composable
-fun UserTag(color: Color) {
+fun UserTag(color: Color, compact: Boolean = false) {
     Box(
         modifier = Modifier
             .width(40.dp)
-            .background(color.copy(alpha = 0.22f), RoundedCornerShape(4.dp))
+            .background(color.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
             .padding(horizontal = 2.dp, vertical = 0.dp)
     ) {
-        Text(stringResource(R.string.user), color = color, fontWeight = FontWeight.Medium, fontSize = 8.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+        Text(stringResource(R.string.user), color = Oled.textPrimary, fontWeight = FontWeight.Normal, fontSize = if (compact) 9.sp else 8.sp, lineHeight = if (compact) 10.sp else TextUnit.Unspecified, textAlign = TextAlign.Center, maxLines = 1, softWrap = false, modifier = Modifier.fillMaxWidth())
     }
 }
 
 @Composable
-fun SystemTag(color: Color) {
+fun SystemTag(color: Color, compact: Boolean = false) {
     Box(
         modifier = Modifier
             .width(40.dp)
-            .background(color.copy(alpha = 0.22f), RoundedCornerShape(4.dp))
+            .background(color.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
             .padding(horizontal = 2.dp, vertical = 0.dp)
     ) {
-        Text(stringResource(R.string.system), color = color, fontWeight = FontWeight.Medium, fontSize = 8.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+        Text(stringResource(R.string.system), color = Oled.textPrimary, fontWeight = FontWeight.Normal, fontSize = if (compact) 9.sp else 8.sp, lineHeight = if (compact) 10.sp else TextUnit.Unspecified, textAlign = TextAlign.Center, maxLines = 1, softWrap = false, modifier = Modifier.fillMaxWidth())
     }
 }
 
@@ -502,6 +494,23 @@ fun StatRow(label: String, value: String) {
         Text(label, color = Oled.textSecondary, fontSize = 10.sp, modifier = Modifier.width(96.dp))
         Text(value, color = Oled.textPrimary, fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
     }
+}
+
+// The manifest in a flyout: groups of five lines, so the text scrolls a few lines at a time
+@Composable
+fun ManifestFlyout(text: String, onDismiss: () -> Unit) {
+    val lines: List<String> = remember(text) { text.lines() }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.manifest), color = Oled.textPrimary) },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                lines.chunked(5).forEach { chunk -> TextChunk(chunk, onClick = {}) }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close), color = Oled.textPrimary) } },
+        containerColor = Oled.card,
+    )
 }
 
 // Lines of text as one focusable unit: clicking or OK folds it
@@ -700,5 +709,18 @@ fun CompactLink(name: String, description: String, icon: ImageVector? = null, on
             Spacer(modifier = Modifier.width(8.dp))
             Icon(icon, contentDescription = null, tint = Oled.textSecondary, modifier = Modifier.size(12.dp))
         }
+    }
+}
+
+// A caption and inline controls on one row: "Launch: [ ] [ ]"
+@Composable
+fun PairRow(caption: String, content: @Composable RowScope.() -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(caption, color = Oled.textPrimary, fontSize = 12.sp, lineHeight = 14.sp, modifier = Modifier.padding(end = 10.dp))
+        Spacer(modifier = Modifier.weight(1f))
+        content()
     }
 }

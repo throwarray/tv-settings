@@ -48,6 +48,30 @@ object KeySettings {
 
     fun isOn(context: Context, key: String): Boolean = read(context, key) == "1"
 
+    // A privacy choice is kept, and put back when something else resets it (the Alexa wake word resets on boot)
+    fun remember(context: Context, flag: FlagSetting, on: Boolean) =
+        context.getSharedPreferences("tvsettings", Context.MODE_PRIVATE).edit().putBoolean("privacy:${flag.key}", on).apply()
+
+    fun hasRemembered(context: Context): Boolean {
+        val prefs = context.getSharedPreferences("tvsettings", Context.MODE_PRIVATE)
+        return privacy.any { prefs.contains("privacy:${it.key}") }
+    }
+
+    // Writes only the keys that differ. Returns how many were written; needs Shizuku for the global table.
+    fun enforce(context: Context): Int {
+        val prefs = context.getSharedPreferences("tvsettings", Context.MODE_PRIVATE)
+        var written = 0
+        for (flag in privacy) {
+            if (!prefs.contains("privacy:${flag.key}")) continue
+            val on = prefs.getBoolean("privacy:${flag.key}", false)
+            for (k in flag.allKeys) {
+                val want = flag.valueFor(on)
+                if (read(context, k) != want && write(context, k, want)) written++
+            }
+        }
+        return written
+    }
+
     fun isOn(context: Context, flag: FlagSetting): Boolean = flag.stateOf(read(context, flag.key))
 
     fun write(context: Context, key: String, value: String): Boolean {

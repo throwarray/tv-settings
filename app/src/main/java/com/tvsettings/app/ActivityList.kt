@@ -104,6 +104,27 @@ object ActivityPrefs {
 
 object ActivityList {
     // Every enabled activity the package declares, A to Z.
+    // The activity to open for an app: its Home activity if it has one (a launcher), else its launcher entry, else the first listed
+    // The intent that opens a package: its leanback or launcher entry, else its main activity whatever the category.
+    // Some apps (com.amazon.firebat, for one) have no launcher entry but do have a MAIN activity.
+    fun launchIntent(context: Context, pkg: String): android.content.Intent? {
+        val pm = context.packageManager
+        val launcher = pm.getLaunchIntentForPackage(pkg)
+        if (launcher != null) return launcher
+        val leanback = pm.getLeanbackLaunchIntentForPackage(pkg)
+        if (leanback != null) return leanback
+        val main = pm.queryIntentActivities(android.content.Intent(android.content.Intent.ACTION_MAIN).setPackage(pkg), 0)
+            .firstOrNull()?.activityInfo ?: return null
+        return android.content.Intent(android.content.Intent.ACTION_MAIN).setComponent(android.content.ComponentName(main.packageName, main.name))
+    }
+
+    fun defaultTarget(context: Context, pkg: String): String? {
+        val pm = context.packageManager
+        return AppActionController.homeActivitiesOf(pm, pkg).firstOrNull()?.first
+            ?: launchIntent(context, pkg)?.component?.flattenToString()
+            ?: load(context, pkg).firstOrNull()?.let { ComponentName(pkg, it.className).flattenToString() }
+    }
+
     fun load(context: Context, pkg: String): List<ActivityEntry> = try {
         val info = context.packageManager.getPackageInfo(pkg, PackageManager.GET_ACTIVITIES)
         (info.activities ?: emptyArray())
@@ -133,7 +154,9 @@ object ActivityList {
     // apps the user can open, A to Z: (package, label)
     fun appChoices(context: Context): List<Pair<String, String>> {
         val pm = context.packageManager
-        return iconPackages(context)
+        return pm.getInstalledPackages(PackageManager.GET_ACTIVITIES)
+            .filter { info -> info.activities?.any { it.enabled } == true }
+            .map { info -> info.packageName }
             .map { pkg -> pkg to try { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() } catch (_: Exception) { pkg } }
             .sortedBy { it.second.lowercase() }
     }
@@ -146,13 +169,11 @@ object ActivityList {
             .sorted()
             .take(60)
 
-    private val iconCache = android.util.LruCache<String, Bitmap>(64)
-
     fun resolveIcon(context: Context, key: String, pkg: String, cls: String, override: String? = null): Bitmap {
         val pm = context.packageManager
         val spec = override ?: ActivityPrefs.icon(context, key)
         val cacheKey = "$key|$spec"
-        iconCache.get(cacheKey)?.let { return it }
+        IconCache.get(cacheKey)?.let { return it }
         val bitmap = try {
             when {
                 spec != null && spec.startsWith("app:") ->
@@ -170,7 +191,7 @@ object ActivityList {
         } catch (_: Exception) {
             emojiBitmap("?", 0xFF37474F.toInt())
         }
-        iconCache.put(cacheKey, bitmap)
+        IconCache.put(cacheKey, bitmap)
         return bitmap
     }
 

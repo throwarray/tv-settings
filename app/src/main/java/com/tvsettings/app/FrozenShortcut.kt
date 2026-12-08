@@ -31,7 +31,7 @@ object FrozenShortcut {
         return sm.requestPinShortcut(info, null)
     }
 
-    private fun appIcon(context: Context, pkg: String): Bitmap {
+    fun appIcon(context: Context, pkg: String): Bitmap {
         val size = 96
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         runCatching { context.packageManager.getApplicationIcon(pkg) }.getOrNull()?.apply {

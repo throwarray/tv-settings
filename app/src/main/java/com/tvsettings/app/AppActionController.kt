@@ -15,7 +15,7 @@ object AppActionController {
     private fun homeIntent() = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
 
     fun launchApp(context: Context, packageName: String) {
-        val intent = context.packageManager.getLaunchIntentForPackage(packageName)
+        val intent = ActivityList.launchIntent(context, packageName)
         if (intent != null) {
             try {
                 context.startActivity(intent)
@@ -27,14 +27,11 @@ object AppActionController {
         }
     }
 
+    // The app's details screen: the one place every app has (the system's permissions screen is not reliable across builds)
     fun openAppInfo(context: Context, packageName: String) {
-        try {
-            context.startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-            )
-        } catch (_: Throwable) {
-            context.toast("Couldn't open app info")
-        }
+        val info = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+        runCatching { context.startActivity(info.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            .onFailure { context.toast("Couldn't open app info") }
     }
 
     fun dreamSettingsAvailable(context: Context): Boolean =
@@ -66,7 +63,16 @@ object AppActionController {
 
     suspend fun forceStopApp(context: Context, packageName: String): Boolean {
         val r = onIo { Shell.forceStop(packageName) }
-        context.toast(if (r.ok) "Force stopped $packageName" else "Force stop failed (is Shizuku connected?)")
+        AppLog.d("app", "force stop " + packageName + ": " + r.ok)
+        val refused = r.output.contains("rotected", ignoreCase = true)
+        if (refused) ProtectedApps.mark(context, packageName)
+        val killed = refused && onIo { Shell.batch(listOf(Shell.Cmd.kill(packageName))).ok }
+        context.toast(when {
+            r.ok -> "Force stopped $packageName"
+            refused -> if (killed) "$packageName is protected: killed its background processes" else "$packageName is protected: use App info"
+            !ShizukuManager.isReady -> "Force stop needs Shizuku"
+            else -> "Force stop failed: ${r.output.take(120)}"
+        })
         return r.ok
     }
 

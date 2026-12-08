@@ -116,8 +116,60 @@ object ServiceSettings {
         val target = component.toComponent() ?: return false
         if (enabled) pruneAccessibility(context)
         if (!editList(context, ACCESSIBILITY, target, enabled)) return false
-        // any change turns the master flag on; turning it off is its own toggle in Advanced
+        // this app's own switch decides what reinforcement keeps: a service turned off here is not put back
+        rememberAccessibility(context, target, enabled)
+        // any change turns the master flag on; turning it off is its own toggle in Advanced. Written only when it changes.
+        if (Settings.Secure.getInt(context.contentResolver, "accessibility_enabled", 0) == 1) return true
         return putSecure(context, "accessibility_enabled", "1")
+    }
+
+    // ---- Reinforcement ----
+
+    private const val WANTED = "accessibility_wanted"
+
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    // short form of a component, so the same service compares equal however it was written
+    private fun canonical(entry: String): String? = entry.toComponent()?.flattenToShortString()
+
+    private fun wantedAccessibility(context: Context): Set<String> =
+        prefs(context).getStringSet(WANTED, emptySet()).orEmpty()
+
+    private fun rememberAccessibility(context: Context, target: ComponentName, enabled: Boolean) {
+        val key = target.flattenToShortString()
+        val wanted = wantedAccessibility(context).filter { canonical(it) != key }.toMutableSet()
+        if (enabled) wanted.add(key)
+        prefs(context).edit().putStringSet(WANTED, wanted).apply()
+    }
+
+    /** Turning reinforcement off: forget what it was keeping, so a later turn-on starts from what is on then. */
+    fun forgetAccessibility(context: Context) {
+        prefs(context).edit().remove(WANTED).apply()
+    }
+
+    /**
+     * Keeps every accessibility service the user has on. The OS ends services under memory pressure and a force stop
+     * drops them from the list; anything wanted that is missing is put back. A service removed through this app's own
+     * toggle is not wanted, so it stays off. Services switched on elsewhere are learned as wanted. Blocking.
+     */
+    fun reinforceAccessibility(context: Context): Boolean {
+        val pm = context.packageManager
+        val current = parse(Settings.Secure.getString(context.contentResolver, ACCESSIBILITY))
+        val on = current.mapNotNull { canonical(it) }.toSet()
+        val wanted = (wantedAccessibility(context) + on).filter { entry ->
+            val cn = entry.toComponent() ?: return@filter false
+            try {
+                pm.getServiceInfo(cn, 0)
+                true
+            } catch (_: PackageManager.NameNotFoundException) {
+                false
+            }
+        }.toSet()
+        prefs(context).edit().putStringSet(WANTED, wanted).apply()
+        val missing = wanted - on
+        if (missing.isEmpty()) return true
+        return putSecure(context, ACCESSIBILITY, (current + missing).joinToString(":")) &&
+            putSecure(context, "accessibility_enabled", "1")
     }
 
     // Reads both the list and the master flag and writes only what's out of step. Blocking.
@@ -130,12 +182,23 @@ object ServiceSettings {
     }
 
     // Always writes the list (with our entry) and the master flag, whether or not they already look right.
+    // Writes only what is wrong. A rewrite of the list, even an identical one, makes the system rebind the accessibility
+    // services, and a rebind removes their overlay windows (the mouse cursor): so an unchanged list must not be written.
+    fun enabledAccessibilityPackages(context: Context): Set<String> =
+        parse(Settings.Secure.getString(context.contentResolver, ACCESSIBILITY))
+            .mapNotNull { it.toComponent()?.packageName }.toSet()
+
+    fun defaultKeyboardPackage(context: Context): String? =
+        Settings.Secure.getString(context.contentResolver, "default_input_method")?.substringBefore('/')
+
     fun writeAccessibility(context: Context, component: String): Boolean {
         val target = component.toComponent() ?: return false
         val current = parse(Settings.Secure.getString(context.contentResolver, ACCESSIBILITY))
-        val updated = current.filter { it.toComponent() != target } + target.flattenToShortString()
-        return putSecure(context, ACCESSIBILITY, updated.joinToString(":")) &&
-            putSecure(context, "accessibility_enabled", "1")
+        val listed = current.any { it.toComponent() == target }
+        val flagOn = Settings.Secure.getInt(context.contentResolver, "accessibility_enabled", 0) == 1
+        if (listed && flagOn) return true
+        if (!listed && !putSecure(context, ACCESSIBILITY, (current + target.flattenToShortString()).joinToString(":"))) return false
+        return flagOn || putSecure(context, "accessibility_enabled", "1")
     }
 
     /** Rewrites [target]'s entry to the short form and drops duplicates. */

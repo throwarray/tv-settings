@@ -124,6 +124,17 @@ object AppIcons {
         }
     }
 
+    // Two sheets: the back one as an L-shaped frame, the front one as a frame with its middle cut out
+    val Copy: ImageVector by lazy {
+        icon("Copy") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(4f, 2f); lineTo(16f, 2f); lineTo(16f, 4f); lineTo(6f, 4f); lineTo(6f, 16f); lineTo(4f, 16f); close()
+                moveTo(8f, 6f); lineTo(20f, 6f); lineTo(20f, 22f); lineTo(8f, 22f); close()
+                moveTo(10f, 8f); lineTo(10f, 20f); lineTo(18f, 20f); lineTo(18f, 8f); close()
+            }
+        }
+    }
+
     val Undo: ImageVector by lazy {
         icon("Undo") {
             path(fill = SolidColor(Color.White)) {

@@ -18,16 +18,18 @@ object RemapEngine {
     // The engine owns Home and the mouse toggle: TVSettings's accessibility versions stand down.
     fun active(context: Context): Boolean = up && enabled(context) && ShizukuManager.isReady
 
+    // remapd also runs for the mouse alone: only with Home remap on does it own Home, else the accessibility redirect keeps it
+    fun ownsHome(context: Context): Boolean = active(context) && homeRemapping(context)
+
+    // remapd owns Home for auto (while it runs) and remap; off and accessibility leave Home to the redirect or nothing
+    fun homeRemapping(context: Context): Boolean =
+        OverlayPrefs.homeBackend(context).let { it == MouseBackend.AUTO || it == MouseBackend.REMAP }
+
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun homeRemap(context: Context): Boolean = prefs(context).getBoolean("home_remap", true)
-
-    fun setHomeRemap(context: Context, on: Boolean) {
-        prefs(context).edit().putBoolean("home_remap", on).apply()
-    }
 
     // The engine runs while Home remap or the remote mouse is on
-    fun enabled(context: Context): Boolean = remapperOn(context) && (homeRemap(context) || mouseOn(context))
+    fun enabled(context: Context): Boolean = remapperOn(context) && (homeRemapping(context) || mouseOn(context))
 
     // Off: Stickman or another remapper owns the remote. Home then falls back to accessibility and the mouse is off.
     fun remapperOn(context: Context): Boolean = prefs(context).getBoolean("remapper", true)
@@ -54,7 +56,9 @@ object RemapEngine {
     fun sync(context: Context): Boolean {
         val launch = OverlayPrefs.homeLaunchTarget(context)
         if (!enabled(context)) return if (up) stop() else true
-        return (up && ShizukuManager.isReady) || start(context, launch)
+        // already running: rewrite the rules (Home remap on or off, the mouse toggle) instead of leaving the old ones
+        if (ShizukuManager.isReady && running()) return updateRules(context, launch)
+        return start(context, launch)
     }
 
     fun running(): Boolean = Shell.pidAlive("$DIR/remapd.pid", "remapd")
@@ -62,9 +66,23 @@ object RemapEngine {
     // remap.conf v2 lines: "<code> <layer> <action>"
     // Linux code for the remote's Recents key, from getevent -l
     const val RECENT_CODE = 748   // 0x02ec from getevent -l
-    const val RECENTS_TARGET = "com.amazon.tv.launcher/com.amazon.tv.launcher.deeplink.activity.RecentDeepLinkActivityDI"
 
-    fun recents(context: Context): Boolean = prefs(context).getBoolean("recents", true)
+    // Recents: off, auto, remap or accessibility, as Home is handled
+    fun recentsBackend(context: Context): String = prefs(context).getString("recents_backend", MouseBackend.AUTO) ?: MouseBackend.AUTO
+
+    fun setRecentsBackend(context: Context, backend: String) {
+        prefs(context).edit().putString("recents_backend", backend).apply()
+        updateRules(context, OverlayPrefs.homeLaunchTarget(context))
+    }
+
+    // remapd owns the recents key while it runs, for auto and remap
+    fun recentsRemapping(context: Context): Boolean =
+        recentsBackend(context).let { it == MouseBackend.AUTO || it == MouseBackend.REMAP }
+
+    // the accessibility key handler takes the key when remapd doesn't
+    fun recentsByAccessibility(context: Context): Boolean =
+        recentsBackend(context).let { it == MouseBackend.AUTO || it == MouseBackend.ACCESSIBILITY } &&
+            !(active(context) && recentsRemapping(context))
 
     fun doubleMs(context: Context): Int = prefs(context).getInt("double_ms", 250)
     fun holdMs(context: Context): Int = prefs(context).getInt("hold_ms", 600)
@@ -75,9 +93,27 @@ object RemapEngine {
         updateRules(context, OverlayPrefs.homeLaunchTarget(context))
     }
 
-    fun setRecents(context: Context, on: Boolean) {
-        prefs(context).edit().putBoolean("recents", on).apply()
+
+    // The recents activity to intercept (the one the key stands for); empty means the platform key
+    fun recentsIntercept(context: Context): String = prefs(context).getString("recents_intercept", "") ?: ""
+
+    fun setRecentsIntercept(context: Context, component: String): Boolean {
+        prefs(context).edit().putString("recents_intercept", component).apply()
+        return true
     }
+
+    // The activity the recents key opens; empty means the platform recents key
+    fun recentsTarget(context: Context): String = prefs(context).getString("recents_target", "") ?: ""
+
+    // false when the redirect would be the intercepted activity itself (it would loop)
+    // The same activity as the intercept is allowed: the key then relaunches it fresh (see OverlayService)
+    fun setRecentsTarget(context: Context, component: String): Boolean {
+        prefs(context).edit().putString("recents_target", component).apply()
+        updateRules(context, OverlayPrefs.homeLaunchTarget(context))
+        return true
+    }
+
+    private fun noLaunch(launch: String) = ShellText.component(launch) == null
 
     // Home opens the launcher the way a Home press does (HOME category); Play/Pause double press toggles the mouse
     private fun rules(context: Context, launch: String): List<String> {
@@ -85,7 +121,10 @@ object RemapEngine {
         val stock = OverlayPrefs.homeRedirectTarget(context)
         val start = "sh am start -a android.intent.action.MAIN -c android.intent.category.HOME -f 0x10200000 -n"
         val stockTarget = ShellText.component(stock)
-        val home = HOME_CODES.flatMap { code -> listOfNotNull("$code tap sh $DIR/home.sh", stockTarget?.let { "$code double $start $it" }) }
+        // Home is mapped only while Home remap is on: remapd can also be running for the mouse alone
+        // and only with a launch target: without one home.sh doesn't exist, and Home would do nothing
+        val home = if (!homeRemapping(context) || noLaunch(launch)) emptyList() else
+            HOME_CODES.flatMap { code -> listOfNotNull("$code tap sh $DIR/home.sh", stockTarget?.let { "$code double $start $it" }) }
         // Play/Pause's double press toggles the remap pointer only when the remap pointer is the backend;
         // otherwise the key passes through to the accessibility cursor
         val mouse = if (MouseBackend.resolve(context) == MouseBackend.REMAP) {
@@ -93,11 +132,19 @@ object RemapEngine {
         } else {
             emptyList()
         }
-        val recentRule = if (recents(context)) listOf("$RECENT_CODE tap sh am start -n $RECENTS_TARGET") else emptyList()
+        // KEYCODE_APP_SWITCH (187): the platform recents key, the same on every device
+        val recentRule = when {
+            !recentsRemapping(context) -> emptyList()
+            // -f 0x14000000: new task, clear top: a relaunch, so an activity stuck offline starts again
+            ShellText.component(recentsTarget(context)) != null -> listOf("$RECENT_CODE tap sh am start -f 0x14000000 -n ${recentsTarget(context)}")
+            else -> listOf("$RECENT_CODE tap sh input keyevent 187")
+        }
+        // Order matters: remapd before this version sends any unknown "set" name to hold_ms, so mouse_speed comes
+        // first and hold_ms last. Then an older libremapd.so still ends with the right hold time.
         val timing = listOf(
+            "set mouse_speed ${OverlayPrefs.speedPercent(context)}",
             "set double_ms ${doubleMs(context)}",
             "set hold_ms ${holdMs(context)}",
-            "set mouse_speed ${OverlayPrefs.speedPercent(context)}",
         )
         return timing + home + mouse + recentRule
     }
@@ -164,17 +211,18 @@ object RemapEngine {
     fun ensure(context: Context, launch: String) {
         up = running()
         // a running remapd may have older rules (before a rule was added): rewrite them every time
-        if (up) Shell.script(listOf(rulesWrite(context, launch)))
+        if (up) Shell.script(listOf(homeScriptWrite(launch), rulesWrite(context, launch)))
         sync(context)
     }
 
-    // The script behind the Home tap: One Touch Play wakes the TV and switches it to this input, then the launcher opens
+    // The script behind the Home tap. Wake and One Touch Play only when the screen is asleep: sent to an awake TV they
+    // switch input (a Roku then goes to its own home). The launcher opens either way.
     private fun homeScriptWrite(launch: String): String {
         // a name that isn't a plain package/class writes nothing: Home keeps its last script
         val target = ShellText.component(launch) ?: return ":"
         return ShellText.writeFile(
             "$DIR/home.sh",
-            "input keyevent KEYCODE_WAKEUP >/dev/null 2>&1; cmd hdmi_control onetouchplay >/dev/null 2>&1; am start -a android.intent.action.MAIN -c android.intent.category.HOME -f 0x10200000 -n $target",
+            "if ! dumpsys power 2>/dev/null | grep -q mWakefulness=Awake; then input keyevent KEYCODE_WAKEUP >/dev/null 2>&1; cmd hdmi_control onetouchplay >/dev/null 2>&1; fi; am start -a android.intent.action.MAIN -c android.intent.category.HOME -f 0x10200000 -n $target",
             executable = true,
         )
     }
@@ -183,8 +231,11 @@ object RemapEngine {
         ShellText.writeFile("$DIR/remap.conf", rules(context, launch).joinToString("\n"))
 
     // Applies a new launch target to a running engine. remapd re-reads remap.conf when it changes.
-    fun updateRules(context: Context, launch: String): Boolean =
-        active(context) && Shell.script(listOf(homeScriptWrite(launch), rulesWrite(context, launch))).ok
+    fun updateRules(context: Context, launch: String): Boolean {
+        if (!enabled(context) || !ShizukuManager.isReady || !running()) return false
+        up = true
+        return Shell.script(listOf(homeScriptWrite(launch), rulesWrite(context, launch))).ok
+    }
 
     private const val MOUSE_CMD = "$DIR/mouse.cmd"
 

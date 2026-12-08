@@ -11,13 +11,16 @@ import android.provider.OpenableColumns
 
 // Installs through PackageInstaller under REQUEST_INSTALL_PACKAGES. Shizuku can grant that app-op once.
 object ApkInstaller {
-    fun prepareAndInstall(context: Context, uri: Uri): Boolean {
+    // Null when the install was handed to the system, else why it wasn't
+    fun prepareAndInstall(context: Context, uri: Uri): String? {
         if (Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls() && ShizukuManager.isReady) {
             Shell.appOpsSet(context.packageName, "REQUEST_INSTALL_PACKAGES", "allow")
         }
-        // without the install permission there is no screen to send the user to on this device: report it
-        if (Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) return false
-        val input = context.contentResolver.openInputStream(uri) ?: return false
+        // without the install permission there is no screen to send the user to on this device: say so
+        if (Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
+            return if (ShizukuManager.isReady) "Android didn't allow installs from this app" else "Needs Shizuku once, to allow installs from this app"
+        }
+        val input = context.contentResolver.openInputStream(uri) ?: return "Couldn't open the file"
         input.use { apkInput ->
             val pi = context.packageManager.packageInstaller
             val id = pi.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
@@ -33,7 +36,7 @@ object ApkInstaller {
                 session.commit(pending.intentSender)
             }
         }
-        return true
+        return null
     }
 
     fun displayName(context: Context, uri: Uri): String = try {
@@ -58,11 +61,30 @@ class InstallResultReceiver : BroadcastReceiver() {
     }
 }
 
+private fun installed(r: ShellResult) = r.ok && r.output.contains("Success", ignoreCase = true)
+
+// pm's own words for what went wrong: its last line
+private fun reason(r: ShellResult) = r.lines.lastOrNull()?.take(160) ?: "exit ${r.exitCode}"
+
+private fun installFile(path: String): String? {
+    var result = Shell.installApk(path)
+    // Not an install failure but an access one (the shell can't read the file where it is): install from a copy it owns
+    if (!installed(result) && !result.output.contains("INSTALL_", ignoreCase = true)) {
+        val copy = "/data/local/tmp/tvsettings_install.apk"
+        if (Shell.copy(path, copy).ok) {
+            result = Shell.installApk(copy)
+            Shell.removeFile(copy)
+        }
+    }
+    return if (installed(result)) null else reason(result)
+}
+
 // A file from our browser is installed through the shell (Shizuku can read all of shared storage); the document picker's
 // content Uri carries its own temporary read access and goes through a PackageInstaller session.
-fun ApkInstaller.installFromUri(context: Context, uri: Uri): Boolean = try {
-    if (uri.scheme == "file" && ShizukuManager.isReady) Shell.installApk(uri.path.orEmpty()).ok
+// Returns null when the install went through, else the reason.
+fun ApkInstaller.installFromUri(context: Context, uri: Uri): String? = try {
+    if (uri.scheme == "file" && ShizukuManager.isReady) installFile(uri.path.orEmpty())
     else prepareAndInstall(context, uri)
-} catch (_: Throwable) {
-    false
+} catch (e: Throwable) {
+    e.message ?: e.javaClass.simpleName
 }

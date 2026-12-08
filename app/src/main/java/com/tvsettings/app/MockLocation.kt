@@ -72,16 +72,17 @@ object MockLocation {
     // Blocking; needs Shizuku.
     fun grantLocation(context: Context): Boolean = Shell.permission(context.packageName, FINE, true).ok
 
-    fun start(context: Context) {
-        val intent = Intent(context, MockLocationService::class.java)
-        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+    // The accessibility service starts or stops its feed to match (on the main thread, where its handler is)
+    fun feedChanged() {
+        Handler(Looper.getMainLooper()).post { overlayServiceInstance?.feedChanged() }
     }
 
-    // Blocking. Enabling makes this app the mock-location app (an app-op) through Shizuku, then starts the service.
+    // Blocking. Enabling makes this app the mock-location app (an app-op) through Shizuku, then runs the feed.
     fun setEnabled(context: Context, enabled: Boolean): Boolean {
         if (!enabled) {
             prefs(context).edit().putBoolean(KEY_ENABLED, false).apply()
-            context.stopService(Intent(context, MockLocationService::class.java))
+            OverlayPrefs.syncAccessibility(context)
+            feedChanged()
             return true
         }
         if (!isMockApp(context)) {
@@ -93,16 +94,23 @@ object MockLocation {
         }
         if (!isMockApp(context)) return false
         prefs(context).edit().putBoolean(KEY_ENABLED, true).apply()
-        start(context)
+        OverlayPrefs.syncAccessibility(context)   // keeps the accessibility service bound, which runs the feed
+        feedChanged()
         return true
     }
 }
 
 /** Feeds the saved coordinates to the GPS and network providers once a second. */
-class MockLocationService : Service() {
+/**
+ * The mock location feed, run by the accessibility service (OverlayService): it has no foreground notification, and the
+ * system keeps accessibility services bound, so the feed starts with the service and survives the boot without one.
+ */
+class MockFeed(private val service: Context) {
     private val handler = Handler(Looper.getMainLooper())
     private val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+    private var running = false
     private var ready = false
+    private var attempts = 0
 
     private val tick = object : Runnable {
         override fun run() {
@@ -111,28 +119,43 @@ class MockLocationService : Service() {
         }
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    private val retry = Runnable { startTicking() }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification())
+    fun start() {
+        if (running) return
+        running = true
+        attempts = 0
+        startTicking()
+    }
+
+    fun stop() {
+        running = false
+        handler.removeCallbacks(tick)
+        handler.removeCallbacks(retry)
+        if (ready) {
+            val manager = service.getSystemService(LocationManager::class.java)
+            providers.forEach { runCatching { manager.removeTestProvider(it) } }
+        }
+        ready = false
+    }
+
+    // The providers can refuse while the system settles: try again for about a minute, then give up
+    private fun startTicking() {
+        if (!running) return
         if (!ready) ready = setUpProviders()
         if (!ready) {
-            stopSelf()
-            return START_NOT_STICKY
+            if (++attempts > 20) running = false else handler.postDelayed(retry, 3000)
+            return
         }
         handler.removeCallbacks(tick)
         handler.post(tick)
-        return START_STICKY
     }
 
     private fun setUpProviders(): Boolean {
-        val manager = getSystemService(LocationManager::class.java)
+        val manager = service.getSystemService(LocationManager::class.java)
         return try {
             providers.forEach { name ->
-                try {
-                    manager.removeTestProvider(name)
-                } catch (_: Exception) {
-                }
+                runCatching { manager.removeTestProvider(name) }
                 manager.addTestProvider(
                     name, false, false, false, false, true, true, true, Criteria.POWER_LOW, Criteria.ACCURACY_FINE
                 )
@@ -145,8 +168,8 @@ class MockLocationService : Service() {
     }
 
     private fun push() {
-        val (lat, lon) = MockLocation.coordinates(this)
-        val manager = getSystemService(LocationManager::class.java)
+        val (lat, lon) = MockLocation.coordinates(service)
+        val manager = service.getSystemService(LocationManager::class.java)
         providers.forEach { name ->
             val location = Location(name).apply {
                 latitude = lat
@@ -156,44 +179,7 @@ class MockLocationService : Service() {
                 time = System.currentTimeMillis()
                 elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
             }
-            try {
-                manager.setTestProviderLocation(name, location)
-            } catch (_: Exception) {
-            }
+            runCatching { manager.setTestProviderLocation(name, location) }
         }
-    }
-
-    private fun buildNotification(): Notification {
-        val builder = if (Build.VERSION.SDK_INT >= 26) {
-            getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, getString(R.string.mock_location_channel), NotificationManager.IMPORTANCE_MIN)
-            )
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION") Notification.Builder(this)
-        }
-        return builder
-            .setSmallIcon(R.drawable.ic_settings_gear)
-            .setContentTitle(getString(R.string.mock_location_title))
-            .setOngoing(true)
-            .setShowWhen(false)
-            .build()
-    }
-
-    override fun onDestroy() {
-        handler.removeCallbacks(tick)
-        val manager = getSystemService(LocationManager::class.java)
-        providers.forEach {
-            try {
-                manager.removeTestProvider(it)
-            } catch (_: Exception) {
-            }
-        }
-        super.onDestroy()
-    }
-
-    private companion object {
-        const val CHANNEL_ID = "mock_location"
-        const val NOTIFICATION_ID = 7022
     }
 }

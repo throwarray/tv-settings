@@ -35,25 +35,6 @@ object Debloat {
         "com.amazon.device.software.ota", "com.amazon.device.software.ota.override", "com.amazon.tv.forcedotaupdater.v2",
     )
 
-    fun quietOn(context: Context): Boolean = prefs(context).getBoolean("quiet", false)
-    fun setQuiet(context: Context, on: Boolean) { prefs(context).edit().putBoolean("quiet", on).apply() }
-    fun otaOn(context: Context): Boolean = prefs(context).getBoolean("ota", false)
-    fun setOta(context: Context, on: Boolean) { prefs(context).edit().putBoolean("ota", on).apply() }
-
-    // on: no background run (and the usage proxy loses usage access), then stop them; off: back to default
-    fun quietCommands(on: Boolean): List<String> = TELEMETRY_PKGS.flatMap { p ->
-        val mode = if (on) "ignore" else "default"
-        listOfNotNull(
-            Shell.Cmd.appOps(p, "RUN_ANY_IN_BACKGROUND", mode),
-            if (p == USAGE_PROXY) Shell.Cmd.appOps(p, "GET_USAGE_STATS", mode) else null,
-            if (on) Shell.Cmd.kill(p) else null,
-        )
-    }
-
-    fun otaCommands(on: Boolean): List<String> = OTA_PKGS.flatMap { p ->
-        listOf(Shell.Cmd.suspend(p, on), Shell.Cmd.setEnabled(p, !on))
-    }
-
     private val tableState = mutableStateOf<Map<String, Info>>(emptyMap())
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -65,6 +46,18 @@ object Debloat {
     }
 
     fun loadedFrom(context: Context): String? = prefs(context).getString("source", null)
+
+    // The kinds of list there are, and which one is applied
+    const val NONE = "none"
+    const val UAD = "uad"
+    const val CLEANYOURTV = "cleanyourtv"
+    const val CUSTOM = "custom"
+
+    fun sourceKind(context: Context): String = when (val source = loadedFrom(context)) {
+        null -> NONE
+        "uad-ng" -> UAD
+        else -> if (source.startsWith("tellyscope:")) CLEANYOURTV else CUSTOM
+    }
 
     fun loadedName(context: Context): String? = prefs(context).getString("source_name", null)
 
@@ -103,7 +96,20 @@ object Debloat {
         val list = parseIndex(text)
         if (list.isEmpty()) throw IllegalStateException("the index has no devices")
         File(context.filesDir, INDEX_FILE).writeText(text)
+        prefs(context).edit().putLong("index_at", System.currentTimeMillis()).apply()
         return list
+    }
+
+    fun indexUpdatedAt(context: Context): Long = prefs(context).getLong("index_at", 0L)
+
+    // Enables every disabled app on this device, including ones frozen by hand. Blocking.
+    fun reenableAll(context: Context): Int {
+        val frozen = context.packageManager
+            .getInstalledApplications(android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS)
+            .filter { !it.enabled }
+            .map { it.packageName }
+        Shell.batch(frozen.map { Shell.Cmd.setEnabled(it, true) })
+        return frozen.size
     }
 
     // Cleared when the Advanced page closes: the index only exists to pick the right list

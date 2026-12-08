@@ -32,17 +32,18 @@ enum class AppFilter(@StringRes val labelRes: Int) {
     SYSTEM(R.string.filter_system),
 }
 
-/** Each key sorts ascending; the UI reverses it. */
+/** Each key sorts ascending; the UI reverses it. Dates read newest first, so the chevron down shows the latest. */
 enum class AppSort(@StringRes val labelRes: Int, val comparator: Comparator<AppRecord>) {
     NAME(R.string.sort_name, compareBy<AppRecord> { it.appName.lowercase() }),
     PACKAGE(R.string.sort_package, compareBy<AppRecord> { it.packageName }),
-    INSTALLED(R.string.sort_install_date, compareBy<AppRecord> { it.firstInstallTime }),
-    UPDATED(R.string.sort_updated, compareBy<AppRecord> { it.lastUpdateTime }),
+    INSTALLED(R.string.sort_install_date, compareByDescending<AppRecord> { it.firstInstallTime }),
+    UPDATED(R.string.sort_updated, compareByDescending<AppRecord> { it.lastUpdateTime }),
     // ascending = running first
     ACTIVE(R.string.sort_active, compareByDescending<AppRecord> { it.isActive && it.isEnabled }.thenBy { it.appName.lowercase() }),
     CPU(R.string.sort_cpu, compareBy<AppRecord> { 0f }),
     RAM(R.string.sort_ram, compareBy<AppRecord> { 0L }),
     // ascending = frozen (disabled) first
+    NETWORK(R.string.sort_network, compareBy<AppRecord> { 0L }),
     FROZEN(R.string.sort_frozen, compareByDescending<AppRecord> { !it.isEnabled }.thenBy { it.appName.lowercase() }),
     DEBLOAT(R.string.sort_debloat, compareBy<AppRecord> { Debloat.rank(Debloat.infoFor(it.packageName)?.tone) }),
 }

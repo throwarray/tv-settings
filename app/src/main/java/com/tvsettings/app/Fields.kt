@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -54,6 +55,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.ui.text.font.FontFamily
 
 /**
  * Text edited in place. It is read-only until OK, so moving with the D-pad never brings up the keyboard.
@@ -99,8 +103,8 @@ fun InlineField(
             text = it
             if (commitOnChange) onCommit(it)
         },
-        enabled = enabled,
-        readOnly = !editing,
+        enabled = true,
+        readOnly = !editing || !enabled,
         singleLine = true,
         textStyle = TextStyle(color = Oled.textPrimary, fontSize = 11.sp),
         cursorBrush = SolidColor(Oled.textPrimary),
@@ -109,6 +113,8 @@ fun InlineField(
         interactionSource = interaction,
         modifier = modifier
             .height(32.dp)
+            .defaultMinSize(minWidth = 96.dp)
+            .alpha(if (enabled) 1f else 0.5f)
             .focusRequester(requester)
             .then(if (focusDown != null) Modifier.focusProperties { down = focusDown } else Modifier)
             .onFocusChanged { if (!it.isFocused) finish() }
@@ -195,17 +201,10 @@ fun DownloadRow(
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp)) {
         Text(stringResource(R.string.label_apk_url), color = Oled.textPrimary, fontSize = 12.sp, lineHeight = 14.sp)
         Spacer(modifier = Modifier.height(3.dp))
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            InlineField(
-                value = url, enabled = true, placeholder = stringResource(R.string.subtitle_apk_url),
-                modifier = Modifier.weight(1f), onCommit = onUrl
-            )
-            CompactIconButton(
-                if (running) AppIcons.Stop else Icons.Default.PlayArrow,
-                stringResource(if (running) R.string.label_cancel_download else R.string.label_download_apk),
-                modifier = Modifier.alpha(if (running) busyPulse() else 1f),
-            ) { onToggle() }
-        }
+        InlineField(
+            value = url, enabled = true, placeholder = stringResource(R.string.subtitle_apk_url),
+            modifier = Modifier.fillMaxWidth(), onCommit = onUrl
+        )
         Spacer(modifier = Modifier.height(6.dp))
         Text(stringResource(R.string.label_save_as), color = Oled.textPrimary, fontSize = 12.sp, lineHeight = 14.sp)
         Spacer(modifier = Modifier.height(3.dp))
@@ -215,6 +214,11 @@ fun DownloadRow(
                 modifier = Modifier.weight(1f), onCommit = onName
             )
             CompactIconButton(AppIcons.Folder, stringResource(R.string.label_choose_folder)) { onPickFolder() }
+            CompactIconButton(
+                if (running) AppIcons.Stop else Icons.Default.PlayArrow,
+                stringResource(if (running) R.string.label_cancel_download else R.string.label_download_apk),
+                modifier = Modifier.alpha(if (running) busyPulse() else 1f),
+            ) { onToggle() }
         }
         Text(
             stringResource(R.string.label_folder_value, folder) + if (progress.isNotEmpty()) "  -  $progress" else "",
@@ -223,56 +227,27 @@ fun DownloadRow(
     }
 }
 
-/** Command output: scrolls, highlights when focused, and OK or the icon copies it. */
+/** Command output in a scrolling box, with a copy button beside it. */
 @Composable
 fun OutputBox(output: String) {
     val context = LocalContext.current
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(8.dp)
     fun copy() {
         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("output", output))
         context.toast(context.getString(R.string.copied))
     }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 3.dp)
-            .background(if (focused) Oled.rowFocused else Oled.row, shape)
-            .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
-            .padding(8.dp)
-            .keyDownClick { copy() }
-            .clickable(interactionSource = interaction, indication = null) { copy() },
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            output, color = Oled.textPrimary, fontSize = 11.sp, lineHeight = 14.sp,
-            modifier = Modifier.weight(1f).heightIn(max = 160.dp).verticalScroll(rememberScrollState())
-        )
-        CopyButton { copy() }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        ScrollBox(maxHeight = 160.dp) {
+            Text(output, color = Oled.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 9.sp, lineHeight = 11.sp)
+        }
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp), horizontalArrangement = Arrangement.End) {
+            CopyButton { copy() }
+        }
     }
 }
 
-/** Text button for copying, same size as the icon buttons. */
+/** Icon button for copying, the size of the other icon buttons. */
 @Composable
-fun CopyButton(onClick: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(8.dp)
-    Box(
-        modifier = Modifier
-            .height(32.dp)
-            .background(if (focused) Oled.rowFocused else Oled.row, shape)
-            .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
-            .keyDownClick { onClick() }
-            .clickable(interactionSource = interaction, indication = null) { onClick() }
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(stringResource(R.string.copy), color = Oled.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-    }
-}
+fun CopyButton(onClick: () -> Unit) = CompactIconButton(AppIcons.Copy, stringResource(R.string.copy), onClick = onClick)
 
 /** Search edited in place; the list filters as you type. */
 @Composable
@@ -283,26 +258,25 @@ fun CompactSearchField(value: String, onValueChange: (String) -> Unit, modifier:
     )
 }
 
-/** Title, value as subtitle, and a Copy label; OK or a click copies the value. */
+/** Title, value as subtitle, and a copy icon button. */
 @Composable
 fun CopyRow(label: String, value: String) {
     val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(8.dp)
-    fun copy() {
+    val copy = {
         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, value))
         context.toast(context.getString(R.string.copied))
     }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(if (focused) Oled.rowFocused else Color.Transparent, shape)
-            .then(if (focused) Modifier.border(2.dp, Oled.focusBorder, shape) else Modifier)
+            .padding(horizontal = 10.dp, vertical = 3.dp)
+            .focusFrame(focused, RoundedCornerShape(8.dp))
             .focusable(interactionSource = interaction)
             .keyDownClick { copy() }
             .clickable(interactionSource = interaction, indication = null) { copy() }
-            .padding(horizontal = 10.dp, vertical = 3.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -310,27 +284,7 @@ fun CopyRow(label: String, value: String) {
             Text(label, color = Oled.textPrimary, fontSize = 12.sp, lineHeight = 14.sp)
             Text(value, color = Oled.textSecondary, fontSize = 10.sp, lineHeight = 12.sp)
         }
-        Box(modifier = Modifier.background(Oled.row, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 4.dp)) {
-            Text(stringResource(R.string.copy), color = Oled.textPrimary, fontSize = 10.sp)
-        }
-    }
-}
-
-// A text field with one button beside it, on one line
-@Composable
-fun FieldActionRow(
-    label: String, value: String, placeholder: String, icon: ImageVector, actionDescription: String,
-    enabled: Boolean, busy: Boolean = false, onCommit: (String) -> Unit, onAction: () -> Unit,
-) {
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp)) {
-        Text(label, color = Oled.textPrimary, fontSize = 12.sp, lineHeight = 14.sp)
-        Spacer(modifier = Modifier.height(3.dp))
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            InlineField(value = value, enabled = true, placeholder = placeholder, modifier = Modifier.weight(1f), onCommit = onCommit)
-            CompactIconButton(icon, actionDescription, modifier = Modifier.alpha(if (busy) busyPulse() else if (enabled) 1f else 0.5f)) {
-                if (enabled) onAction()
-            }
-        }
+        Icon(AppIcons.Copy, contentDescription = null, tint = Oled.textSecondary, modifier = Modifier.size(18.dp))
     }
 }
 

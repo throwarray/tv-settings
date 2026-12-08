@@ -144,6 +144,21 @@ object SystemSettings {
     @Suppress("DEPRECATION")
     fun wifiEnabled(context: Context): Boolean = wifi(context).isWifiEnabled
 
+    @Suppress("DEPRECATION")
+    fun bluetoothEnabled(context: Context): Boolean =
+        android.bluetooth.BluetoothAdapter.getDefaultAdapter()?.isEnabled == true
+
+    // Shell, as Wi-Fi is switched: there is no public call to change Bluetooth on Android TV
+    // Blocking. The setting follows the adapter a moment later, so wait for it: otherwise the switch snaps back
+    fun setBluetooth(context: Context, enabled: Boolean): Boolean {
+        if (!ShizukuManager.isReady || !Shell.bluetooth(enabled).ok) return false
+        repeat(15) {
+            if (bluetoothEnabled(context) == enabled) return true
+            Thread.sleep(400)
+        }
+        return bluetoothEnabled(context) == enabled
+    }
+
     // Shell when Shizuku is up (works on every Android version); otherwise the WifiManager call.
     @Suppress("DEPRECATION")
     fun setWifi(context: Context, enabled: Boolean): Boolean {

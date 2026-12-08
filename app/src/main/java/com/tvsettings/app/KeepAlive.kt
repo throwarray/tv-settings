@@ -19,8 +19,8 @@ import android.os.SystemClock
 import android.provider.Settings
 
 /**
- * The enforcer service keeps the accessibility service enabled while the mouse or the dot is on, and only
- * while "Keep accessibility on" is enabled. A 60 s alarm backs it up.
+ * The enforcer service reinforces accessibility while "Keep accessibility on" is enabled: every service the user
+ * has on is kept on, and TVSettings' own service while the mouse or the dot wants it. A 60 s alarm backs it up.
  */
 object KeepAlive {
     private const val INTERVAL_MS = 60_000L
@@ -30,13 +30,10 @@ object KeepAlive {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    // The service exists only to keep the accessibility setting enforced. Without that option it never runs,
-    // so there is no foreground notification. The accessibility service keeps running on its own.
-    // Off: the enforcer service never starts, so there is no foreground notification.
-    fun needed(context: Context) = false
+    // The enforcer exists only for "Keep accessibility on". Off: it never starts, so there is no foreground notification.
+    fun needed(context: Context) = enforcing(context) || KeySettings.hasRemembered(context)
 
-    // only the accessibility features are enforced; a placed widget alone must not turn the service on
-    fun enforcing(context: Context) = OverlayPrefs.wantsService(context) && OverlayPrefs.enforcerEnabled(context)
+    fun enforcing(context: Context) = OverlayPrefs.enforcerEnabled(context)
 
     fun sync(context: Context) {
         val alarms = context.getSystemService(AlarmManager::class.java)
@@ -49,7 +46,7 @@ object KeepAlive {
             } else {
                 alarms.cancel(pending(context))
             }
-            try {
+            if (!EnforcerService.running) try {
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(service) else context.startService(service)
             } catch (_: Exception) {
                 // background starts are restricted on newer Android; the alarm covers it
@@ -60,12 +57,14 @@ object KeepAlive {
         }
     }
 
-    // Blocking. [force] writes the keys even when they look right; otherwise it only fixes what's out of step.
+    // Blocking. [force] writes this app's own service even when its keys look right. This app's service is written only
+    // while the mouse or the dot wants it; every other accessibility service is reinforced regardless.
     fun enforce(context: Context, force: Boolean) {
         if (!enforcing(context)) return
-        val component = ComponentName(context, OverlayService::class.java).flattenToString()
-        if (force) ServiceSettings.writeAccessibility(context, component)
-        else ServiceSettings.ensureAccessibility(context, component)
+        if (force && OverlayPrefs.wantsService(context)) {
+            ServiceSettings.writeAccessibility(context, ComponentName(context, OverlayService::class.java).flattenToString())
+        }
+        ServiceSettings.reinforceAccessibility(context)
     }
 
     // Shell-only, so it needs Shizuku: WRITE_SECURE_SETTINGS can't change the idle whitelist.
@@ -99,11 +98,20 @@ class EnforcerService : Service() {
             stopSelf()
             return
         }
+        // the privacy choices are put back at most once a minute, and only while Shizuku can write them
+        if (ShizukuManager.isReady && SystemClock.uptimeMillis() - lastPrivacyCheck >= 60_000) {
+            lastPrivacyCheck = SystemClock.uptimeMillis()
+            KeySettings.enforce(this)
+        }
         KeepAlive.enforce(this, force)
     }
 
+    private var lastPrivacyCheck = 0L
+
     override fun onCreate() {
         super.onCreate()
+        running = true
+        startForegroundCompat()
         val t = HandlerThread("tvsettings-enforcer").apply { start() }
         val h = Handler(t.looper)
         thread = t
@@ -125,7 +133,6 @@ class EnforcerService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundCompat()
         handler?.let {
             it.removeCallbacks(periodic)
             it.removeCallbacks(reactive)
@@ -156,6 +163,7 @@ class EnforcerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        running = false
         observer?.let { contentResolver.unregisterContentObserver(it) }
         observer = null
         handler?.removeCallbacksAndMessages(null)
@@ -165,7 +173,10 @@ class EnforcerService : Service() {
         super.onDestroy()
     }
 
-    private companion object {
+    companion object {
+        // true while the service runs: a sync doesn't start it again, which would re-post its notification
+        @Volatile var running = false
+
         const val CHANNEL_ID = "enforcer"
         const val NOTIFICATION_ID = 7023
         const val CHECK_MS = 5_000L
@@ -192,11 +203,14 @@ class KeepAliveReceiver : BroadcastReceiver() {
 }
 
 /** After boot or an update: mock location, the enforcer, and one forced write. */
-private const val BOOT_LAUNCH_DELAY_MS = 3000L
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (MockLocation.isEnabled(context)) MockLocation.start(context)
+        if (intent.action == BootLaunch.ACTION) {
+            BootLaunch.tryLaunch(context, "safety alarm")
+            return
+        }
+        AppLog.d("boot", intent.action ?: "no action")
         // accessibility is enforced on boot and after an update, whatever the keep-accessibility setting says
         if (intent.action == android.content.Intent.ACTION_BOOT_COMPLETED || intent.action == android.content.Intent.ACTION_MY_PACKAGE_REPLACED) {
             Thread {
@@ -209,29 +223,30 @@ class BootReceiver : BroadcastReceiver() {
             // an update drops the accessibility binding; writing the saved setting again restores it
             OverlayPrefs.setHomeRedirect(
                 context,
-                OverlayPrefs.homeRedirectEnabled(context),
                 OverlayPrefs.homeRedirectTarget(context),
                 OverlayPrefs.homeLaunchTarget(context),
             )
         }
-        val bootTarget = if (intent.action == android.content.Intent.ACTION_BOOT_COMPLETED) {
+        if (intent.action == android.content.Intent.ACTION_BOOT_COMPLETED) {
+            OverlayPrefs.markBoot(context)
             BootFlags.applyAtBoot(context)
-            // home on boot takes priority: the launcher chosen for Home in Remapping
-            val home = if (OverlayPrefs.homeOnBoot(context)) OverlayPrefs.homeLaunchTarget(context) else null
-            val chosen = if (BootFlags.get(context, "launch_on")) BootFlags.launchTarget(context) else null
-            android.content.ComponentName.unflattenFromString(home ?: chosen ?: "")
+            KeepAlive.sync(context)   // starts the enforcer if anything needs it (privacy, accessibility)
+            if (WeatherWidget.hasWidgets(context)) Weather.schedule(context)
+        }
+        val boot = intent.action == android.content.Intent.ACTION_BOOT_COMPLETED
+        // home on boot takes priority: the launcher chosen for Home in Remapping, launched once a moment later
+        val home = if (boot && OverlayPrefs.homeOnBoot(context)) {
+            android.content.ComponentName.unflattenFromString(OverlayPrefs.homeLaunchTarget(context))
                 ?.takeIf { it.packageName != context.packageName }
         } else null
-        if (bootTarget != null) {
-            // the home screen isn't ready at BOOT_COMPLETED: launch once, a moment later. goAsync keeps the receiver alive for it.
-            val pending = goAsync()
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                runCatching {
-                    context.startActivity(android.content.Intent(android.content.Intent.ACTION_MAIN).setComponent(bootTarget).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-                }
-                pending.finish()
-            }, BOOT_LAUNCH_DELAY_MS)
-        }
+        // the custom app: launched by BootLaunch (accessibility when enabled, else a boot timer)
+        val chosen = if (boot && home == null && BootFlags.get(context, "launch_on")) {
+            android.content.ComponentName.unflattenFromString(BootFlags.launchTarget(context))
+                ?.takeIf { it.packageName != context.packageName }
+        } else null
+        val bootTarget = home ?: chosen
+        // the chosen app (Home or custom) starts through BootLaunch: the same launch method for both
+        if (boot) BootLaunch.arm(context)
         if (intent.action == android.content.Intent.ACTION_BOOT_COMPLETED && bootTarget == null && OverlayPrefs.homeOnBoot(context)) {
             val live = overlayServiceInstance
             if (live != null) {

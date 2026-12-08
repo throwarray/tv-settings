@@ -26,6 +26,9 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.os.Build
 
 // The running service, so boot can ask it for a redirect (see KeepAlive)
 @Volatile
@@ -35,7 +38,8 @@ object OverlayPrefs {
     const val PREFS = "tvsettings"
     private const val DOT = "vpn_dot_enabled"
     private const val ENFORCER = "enforcer_enabled"
-    private const val HOME_REDIRECT = "home_redirect"
+    private const val HOME_BACKEND = "home_backend"
+    const val HOME_OFF = "off"
     private const val HOME_TARGET = "home_redirect_target"
     private const val HOME_LAUNCH = "home_redirect_launch"
     private const val HOME_BOOT = "home_on_boot"
@@ -48,12 +52,21 @@ object OverlayPrefs {
     // black-screen time between the intercepted home and the redirect: the remap double-press delay
     fun homeDelayMs(context: Context): Int = RemapEngine.doubleMs(context)
 
+
+    // On wake: the delay before it runs, the effects as a window, and scanlines over them
+    fun wakeDelayMs(context: Context): Int = prefs(context).getInt("wake_delay_ms", 0)
+    fun setWakeDelayMs(context: Context, ms: Int) = prefs(context).edit().putInt("wake_delay_ms", ms).apply()
+
     fun setDot(context: Context, enabled: Boolean): Boolean = set(context, DOT, enabled)
 
     fun enforcerEnabled(context: Context): Boolean = prefs(context).getBoolean(ENFORCER, false)
 
-    // Fallback for when the remap engine is down: on by default
-    fun homeRedirectEnabled(context: Context): Boolean = prefs(context).getBoolean(HOME_REDIRECT, true)
+    // Which engine serves Home: auto (remapd when it runs, else the accessibility redirect), remap, or accessibility
+    fun homeBackend(context: Context): String = prefs(context).getString(HOME_BACKEND, MouseBackend.AUTO) ?: MouseBackend.AUTO
+
+    // The accessibility redirect runs for auto and accessibility only
+    fun homeRedirectEnabled(context: Context): Boolean =
+        homeBackend(context).let { it == MouseBackend.AUTO || it == MouseBackend.ACCESSIBILITY }
 
     // flattened component of the home activity to intercept (Amazon's by default)
     fun homeRedirectTarget(context: Context): String = prefs(context).getString(HOME_TARGET, null) ?: DEFAULT_INTERCEPT
@@ -63,17 +76,31 @@ object OverlayPrefs {
 
     fun homeOnBoot(context: Context): Boolean = prefs(context).getBoolean(HOME_BOOT, false)
 
+    // Set at BOOT_COMPLETED: the boot launch owns the screen for a while, so the event-driven Home redirect waits
+    fun markBoot(context: Context) = prefs(context).edit().putLong("boot_at", System.currentTimeMillis()).apply()
+
+    fun inBootWindow(context: Context): Boolean =
+        System.currentTimeMillis() - prefs(context).getLong("boot_at", 0L) < BOOT_WINDOW_MS
+
+    private const val BOOT_WINDOW_MS = 60_000L
+
+
+
     fun setHomeOnBoot(context: Context, on: Boolean): Boolean {
         prefs(context).edit().putBoolean(HOME_BOOT, on).apply()
         return true
     }
 
     // the accessibility service is needed by the mouse, the dot and the home redirect
-    fun wantsService(context: Context): Boolean = dotEnabled(context) || homeRedirectEnabled(context) || mouseEnabled(context)
+    fun wantsService(context: Context): Boolean =
+        dotEnabled(context) || homeRedirectEnabled(context) || mouseEnabled(context) || MockLocation.isEnabled(context) || WakeAction.enabled(context)
 
-    fun setHomeRedirect(context: Context, enabled: Boolean, intercept: String, launch: String): Boolean {
+    // Writes the accessibility setting for whatever needs the service now
+    fun syncAccessibility(context: Context): Boolean =
+        ServiceSettings.setAccessibilityEnabled(context, ComponentName(context, OverlayService::class.java).flattenToString(), wantsService(context))
+
+    fun setHomeRedirect(context: Context, intercept: String, launch: String): Boolean {
         prefs(context).edit()
-            .putBoolean(HOME_REDIRECT, enabled)
             .putString(HOME_TARGET, intercept)
             .putString(HOME_LAUNCH, launch)
             .apply()
@@ -83,8 +110,28 @@ object OverlayPrefs {
         return ok
     }
 
+    // The intercept and launch targets together; the Home rules are rebuilt for the launch target
+    fun setHomeTargets(context: Context, intercept: String, launch: String): Boolean {
+        // the redirect lands on whatever it opens: pointing it at the intercepted activity would loop
+        if (sameActivity(intercept, launch)) return false
+        return setHomeRedirect(context, intercept, launch).also { RemapEngine.updateRules(context, launch) }
+    }
+
+    fun sameActivity(a: String, b: String): Boolean =
+        a.isNotEmpty() && ComponentName.unflattenFromString(a) == ComponentName.unflattenFromString(b)
+
+    fun setHomeBackend(context: Context, backend: String): Boolean {
+        prefs(context).edit().putString(HOME_BACKEND, backend).apply()
+        AppLog.d("home", "handled by " + backend)
+        val component = ComponentName(context, OverlayService::class.java).flattenToString()
+        val ok = ServiceSettings.setAccessibilityEnabled(context, component, wantsService(context))
+        KeepAlive.sync(context)
+        return ok
+    }
+
     fun setEnforcer(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(ENFORCER, enabled).apply()
+        if (!enabled) ServiceSettings.forgetAccessibility(context)
     }
 
     // Blocking. The mouse and the dot both need the accessibility service.
@@ -166,7 +213,10 @@ object OverlayPrefs {
         else -> 0.65f
     }
 
-    fun setMouse(context: Context, enabled: Boolean): Boolean = set(context, MOUSE, enabled)
+    fun setMouse(context: Context, enabled: Boolean): Boolean {
+        AppLog.d("mouse", "accessibility mouse " + enabled)
+        return set(context, MOUSE, enabled)
+    }
 }
 
 /**
@@ -192,6 +242,7 @@ class OverlayService : AccessibilityService() {
     private var lastPlay = 0L                  // last Play press, for the double press
     private var swallowPlayUp = false          // the second Play press's key-up is eaten too
     private var x = 0
+    private var placed = false                // the cursor has a position: set on first measure or move
     private var y = 0
     private var maxX = 0
     private var maxY = 0
@@ -259,7 +310,6 @@ class OverlayService : AccessibilityService() {
         broadcastOn = runCatching {
             registerReceiver(homeReceiver, android.content.IntentFilter("com.amazon.tv.devicecontrol.HOME_PRESSED"))
         }.isSuccess
-        android.util.Log.d("HomeRedirect", "home broadcast receiver ${if (broadcastOn) "on" else "failed"}")
     }
 
     private fun stockPkg(): String? = ComponentName.unflattenFromString(OverlayPrefs.homeRedirectTarget(this))?.packageName
@@ -277,7 +327,6 @@ class OverlayService : AccessibilityService() {
         redirectPending && SystemClock.uptimeMillis() - pendingSince < OverlayPrefs.homeDelayMs(this) + 1_500L
 
     private fun stayOnStock(reason: String, forMs: Long = 0L) {
-        android.util.Log.d("HomeRedirect", "stay on stock: $reason")
         redirectPending = false
         if (forMs > 0) ignoreUntil = SystemClock.uptimeMillis() + forMs
         handler.removeCallbacks(redirect)
@@ -287,7 +336,6 @@ class OverlayService : AccessibilityService() {
     private fun startPending() {
         pendingSince = SystemClock.uptimeMillis()
         redirectPending = true
-        android.util.Log.d("HomeRedirect", "pending redirect")
         showBlackout()
         handler.removeCallbacks(redirect)
         handler.postDelayed(redirect, OverlayPrefs.homeDelayMs(this).toLong())
@@ -306,40 +354,48 @@ class OverlayService : AccessibilityService() {
             return@Runnable
         }
         cooldownUntil = SystemClock.uptimeMillis() + REDIRECT_COOLDOWN_MS
-        android.util.Log.d("HomeRedirect", "redirecting to $launch")
-        try {
-            startActivity(
-                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                    .setComponent(launch).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        } catch (e: Exception) {
-            hideBlackout.run()
-            toast("Home redirect: can't open the launch app")
-        }
+        startFromService(launch)
     }
 
     // Key path: every Home press reaches here first.
     override fun onKeyEvent(event: KeyEvent): Boolean {
         // remapd forwards the keys it doesn't map, so the cursor still gets the arrows and Play while it runs
         if (mouseKey(event)) return true
-        if (event.keyCode == KeyEvent.KEYCODE_APP_SWITCH && RemapEngine.recents(this)) {
+        // the platform's own recents: the same action on any device, with no launcher activity named
+        if (event.keyCode == KeyEvent.KEYCODE_APP_SWITCH && RemapEngine.recentsByAccessibility(this)) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                try {
-                    startActivity(
-                        Intent().setComponent(ComponentName.unflattenFromString(RemapEngine.RECENTS_TARGET))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                } catch (e: Exception) {
-                    toast("Recents: can't open the launcher's recent apps")
+                val target = ComponentName.unflattenFromString(RemapEngine.recentsTarget(this))
+                val intercept = RemapEngine.recentsIntercept(this)
+                when {
+                    target == null -> performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+                    // intercept and redirect are the same activity: relaunch it fresh, rather than redirect to it
+                    OverlayPrefs.sameActivity(intercept, target.flattenToString()) -> {
+                        AppLog.d("recents", "relaunch " + target.flattenToShortString())
+                        val relaunch = Intent().setComponent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        runCatching { startActivity(relaunch) }.onFailure { toast("Couldn't relaunch recents") }
+                    }
+                    else -> startFromService(target)
                 }
             }
             return true
         }
-        if (event.keyCode == KeyEvent.KEYCODE_HOME && OverlayPrefs.homeRedirectEnabled(this)) onHomeKey(event)
+        if (event.keyCode == KeyEvent.KEYCODE_HOME && OverlayPrefs.homeRedirectEnabled(this) && !RemapEngine.ownsHome(this)) onHomeKey(event)
         return false
     }
 
+    private fun startFromService(launch: ComponentName) {
+        AppLog.d("home", "accessibility redirect: start " + launch.flattenToShortString())
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setComponent(launch).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(intent) }.onFailure {
+            hideBlackout.run()
+            toast("Home redirect: can't open the launch app")
+        }
+    }
+
     private fun onHomeKey(event: KeyEvent) {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            AppLog.d("home", "key: remap owns=" + RemapEngine.ownsHome(this) + " accessibility=" + OverlayPrefs.homeRedirectEnabled(this))
+        }
         if (event.action == KeyEvent.ACTION_UP) {
             homeHeld = false
             return
@@ -355,7 +411,6 @@ class OverlayService : AccessibilityService() {
         homeKeysSeen = true
         lastHomeDownAt = now
         lastKeyPressAt = now
-        android.util.Log.d("HomeRedirect", "home key down, curPkg=$curPkg")
         if (pendingActive()) {
             stayOnStock("second press")
             return
@@ -374,8 +429,7 @@ class OverlayService : AccessibilityService() {
         val now = SystemClock.uptimeMillis()
         if (now - lastKeyPressAt < 1000 || now - lastPressMs < 400) return
         lastPressMs = now
-        if (!OverlayPrefs.homeRedirectEnabled(this) || kind == 2 || RemapEngine.active(this)) return
-        android.util.Log.d("HomeRedirect", "press from a non-key source, curPkg=$curPkg")
+        if (!OverlayPrefs.homeRedirectEnabled(this) || kind == 2 || RemapEngine.ownsHome(this)) return
         if (pendingActive()) {
             stayOnStock("second press (source)")
             return
@@ -384,7 +438,6 @@ class OverlayService : AccessibilityService() {
     }
 
     private var nextEnsure = 0L
-    private var nextEnforce = 0L
     private var nextWidget = 0L
 
     // The engine comes back after a reboot, a crash or Shizuku starting late: check every 30 s
@@ -393,11 +446,6 @@ class OverlayService : AccessibilityService() {
             nextEnsure = SystemClock.uptimeMillis() + 30_000
             val launch = OverlayPrefs.homeLaunchTarget(this)
             if (RemapEngine.enabled(this) && ShizukuManager.isReady) io.execute { RemapEngine.ensure(this, launch) }
-        }
-        // the accessibility keep-alive: rewrites the setting if it was turned off, once a minute
-        if (SystemClock.uptimeMillis() >= nextEnforce) {
-            nextEnforce = SystemClock.uptimeMillis() + 60_000
-            io.execute { KeepAlive.enforce(this, false) }
         }
         if (SystemClock.uptimeMillis() >= nextWidget && getSystemService(android.os.PowerManager::class.java).isInteractive && UsageWidget.hasWidgets(this)) {
             nextWidget = SystemClock.uptimeMillis() + 5_000
@@ -426,7 +474,9 @@ class OverlayService : AccessibilityService() {
         val launch = launchPkg()
         // the launch app showing up means the redirect worked: drop the black screen
         if (pkg != null && pkg == launch && now < cooldownUntil) handler.postDelayed(hideBlackout, 250)
-        if (!OverlayPrefs.homeRedirectEnabled(this) || RemapEngine.active(this)) return
+        // a window that appears during the boot launch is the boot, not the user going Home: no redirect for it
+        if (OverlayPrefs.inBootWindow(this)) return
+        if (!OverlayPrefs.homeRedirectEnabled(this) || RemapEngine.ownsHome(this)) return
         val target = ComponentName.unflattenFromString(OverlayPrefs.homeRedirectTarget(this)) ?: return
         // exact package and class only, so the stock home's own screens never match
         if (pkg != target.packageName || cls != target.className) {
@@ -454,12 +504,32 @@ class OverlayService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
+    // Screen-on is only broadcast to registered receivers, so this lives as long as the service does
+    private val effects by lazy { EffectOverlay(this) }
+    private val wakeReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            handler.postDelayed({ WakeAction.fire(this@OverlayService) { effects.show() } }, OverlayPrefs.wakeDelayMs(context).toLong())
+        }
+    }
+    private var wakeRegistered = false
+
+    private fun registerWake() {
+        if (wakeRegistered) return
+        wakeRegistered = true
+        registerReceiver(wakeReceiver, android.content.IntentFilter(Intent.ACTION_SCREEN_ON))
+    }
+
     override fun onServiceConnected() {
+        registerWake()
+        BootLaunch.onAccessibilityConnected(this)
         overlayServiceInstance = this
         registerHomeReceiver()
-        io.execute { if (ShizukuManager.isReady) { Doze.migrate(this); NetBlock.reapply(this) } }
+        io.execute { if (ShizukuManager.isReady) Doze.migrate(this) }
         getSharedPreferences(OverlayPrefs.PREFS, Context.MODE_PRIVATE).registerOnSharedPreferenceChangeListener(prefsListener)
         onPrefsChanged()
+        feedChanged()
+        handler.removeCallbacks(pointerKeepAlive)
+        handler.post(pointerKeepAlive)
         handler.removeCallbacks(watcherTick)
         handler.post(watcherTick)
     }
@@ -470,20 +540,6 @@ class OverlayService : AccessibilityService() {
 
     private fun windowManager(): WindowManager = getSystemService(WindowManager::class.java)
 
-    // ---------------------------------------------------------------- mouse
-
-    // Movement is driven by our own timer while a key is held, not by key-repeat events.
-
-    // Redraws a visible cursor so a colour change shows at once
-
-    // Shizuku when it's connected, otherwise an accessibility gesture
-
-    // With Shizuku, OK sends a real DOWN and UP, so holding OK holds the press while the cursor moves.
-    // Without Shizuku a press is only a tap.
-    // Swipe through the cursor point: +1 scrolls down (finger moves up), -1 scrolls up. Needs Shizuku.
-
-    // remapd's pointer lines, forwarded by the key injector: "P on", "P off", "P dx dy wheel button".
-
     // Full-screen black while the redirect is pending, so the stock launcher never shows.
 
     private val hideBlackout = Runnable {
@@ -491,10 +547,6 @@ class OverlayService : AccessibilityService() {
     }
 
     private fun showBlackout() = BlackActivity.show(this)
-
-    // One move is queued at a time, so the cursor never falls far behind the pointer.
-
-    // direction: 1 swipes down (content moves down), -1 swipes up
 
     private fun gesture(path: Path, durationMs: Long) {
         dispatchGesture(
@@ -637,7 +689,17 @@ class OverlayService : AccessibilityService() {
         return super.onUnbind(intent)
     }
 
+    // The mock location feed runs here, while this service is bound; it follows the mock switch
+    private val mockFeed by lazy { MockFeed(this) }
+
+    fun feedChanged() {
+        if (MockLocation.isEnabled(this)) mockFeed.start() else mockFeed.stop()
+    }
+
     override fun onDestroy() {
+        if (wakeRegistered) runCatching { unregisterReceiver(wakeReceiver) }
+        mockFeed.stop()
+        handler.removeCallbacks(pointerKeepAlive)
         if (overlayServiceInstance === this) overlayServiceInstance = null
         runCatching { unregisterReceiver(homeReceiver) }
         broadcastOn = false
@@ -751,6 +813,7 @@ class OverlayService : AccessibilityService() {
     private fun scaled(step: Int) = (step * OverlayPrefs.speedFactor(this)).toInt().coerceAtLeast(1)
 
     private fun moveBy(step: Int) {
+        if (maxX == 0) measureDisplay()
         var dx = 0
         var dy = 0
         if (KeyEvent.KEYCODE_DPAD_LEFT in held) dx -= step
@@ -770,8 +833,25 @@ class OverlayService : AccessibilityService() {
         if (holding) sendMove()
     }
 
+    // The wake effect as a window, now (the preview button)
+    fun previewEffect() {
+        handler.post { effects.show() }
+    }
+
+    // Called from the app when the mouse changes method: the cursor leaves the screen at once
+    fun cursorOffFromApp() {
+        handler.post { setActive(false) }
+    }
+
     private fun setActive(on: Boolean) {
         if (on == active) return
+        AppLog.d("mouse", "cursor " + (if (on) "shown" else "hidden"))
+        if (on) io.execute {
+            if (!RemapEngine.enabled(this) && RemapEngine.running()) {
+                AppLog.d("mouse", "remapd still running under the accessibility cursor: stopping it")
+                RemapEngine.stop()
+            }
+        }
         active = on
         held.clear()
         if (!on) pressUp()
@@ -787,16 +867,30 @@ class OverlayService : AccessibilityService() {
         }
     }
 
-    private fun showCursor() {
+    // Screen bounds. Centres the cursor once, the first time the bounds are known, so movement made before the cursor is
+    // shown starts from the centre and is not clamped to a corner (an unplaced cursor used to recentre on show).
+    private fun measureDisplay(): DisplayMetrics {
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         windowManager().defaultDisplay.getRealMetrics(metrics)
         maxX = metrics.widthPixels - 1
         maxY = metrics.heightPixels - 1
-        if (x == 0 && y == 0) {
+        if (!placed) {
+            placed = true
             x = maxX / 2
             y = maxY / 2
         }
+        return metrics
+    }
+
+    // While the mouse is on: keep its daemon up (Shizuku starts it; it then runs on its own). Cheap when it is already up.
+    private val pointerKeepAlive: Runnable = Runnable {
+        if (OverlayPrefs.mouseEnabled(this)) io.execute { PointerPipe.keepAlive(this) }
+        handler.postDelayed(pointerKeepAlive, 10_000)
+    }
+
+    private fun showCursor() {
+        val metrics = measureDisplay()
         val size = (16 * metrics.density).toInt()
         cursorHalf = size / 2
         val tint = OverlayPrefs.cursorColor(this)
@@ -815,7 +909,9 @@ class OverlayService : AccessibilityService() {
             windowManager().addView(view, layout)
             cursor = view
             cursorParams = layout
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // the system refused the window: say so, rather than showing nothing
+            AppLog.d("mouse", "cursor window refused: " + e.javaClass.simpleName)
             active = false
         }
     }
@@ -831,35 +927,36 @@ class OverlayService : AccessibilityService() {
         cursorParams = null
     }
 
-    // Shizuku when it's connected, otherwise an accessibility gesture
-    private fun press(viaShell: () -> Boolean, viaGesture: () -> Unit) {
-        if (!ShizukuManager.isReady) {
+    // The pointer daemon (or Shizuku, which starts it) when either can take it, otherwise an accessibility gesture
+    private fun press(viaPointer: () -> Boolean, viaGesture: () -> Unit) {
+        if (!PointerPipe.ready()) {
             viaGesture()
             return
         }
-        io.execute { if (!viaShell()) handler.post { viaGesture() } }
+        io.execute { if (!viaPointer()) handler.post { viaGesture() } }
     }
 
     private fun tap(px: Int, py: Int) =
-        press({ PointerPipe.tap(this, px, py) || Shell.tap(px, py).ok }) { gesture(Path().apply { moveTo(px.toFloat(), py.toFloat()) }, 50) }
+        press({ PointerPipe.tap(this, px, py) }) { gesture(Path().apply { moveTo(px.toFloat(), py.toFloat()) }, 50) }
 
-    // With Shizuku, OK sends a real DOWN and UP, so holding OK holds the press while the cursor moves.
-    // Without Shizuku a press is only a tap.
-    // Swipe through the cursor point: +1 scrolls down (finger moves up), -1 scrolls up. Needs Shizuku.
+    // With the pointer daemon (started through Shizuku, and independent of it after), OK sends a real DOWN and UP, so
+    // holding OK holds the press while the cursor moves. Without it a press is only a tap.
+    // Swipe through the cursor point: +1 scrolls down (finger moves up), -1 scrolls up.
     private fun scrollAt(direction: Int) {
         val half = OverlayPrefs.scrollDistance(this) / 2
         val fromY = (y + direction * half).coerceAtLeast(0)
         val toY = (y - direction * half).coerceAtLeast(0)
         val px = x
         io.execute {
-            if (!(PointerPipe.swipe(this, px, fromY, px, toY, 250) || Shell.swipe(px, fromY, px, toY, 250).ok)) {
-                handler.post { toast("Scroll failed: Shizuku isn't running") }
+            if (!PointerPipe.swipe(this, px, fromY, px, toY, 250)) {
+                // no pointer daemon and no Shizuku: the same drag, as an accessibility gesture
+                handler.post { gesture(Path().apply { moveTo(px.toFloat(), fromY.toFloat()); lineTo(px.toFloat(), toY.toFloat()) }, 250) }
             }
         }
     }
 
     private fun pressDown() {
-        if (!ShizukuManager.isReady) {
+        if (!PointerPipe.ready()) {
             tap(x, y)
             return
         }
@@ -876,8 +973,8 @@ class OverlayService : AccessibilityService() {
 
     private fun sendMotion(action: String, px: Int, py: Int) {
         io.execute {
-            if (!(PointerPipe.motion(this, action, px, py) || Shell.motion(action, px, py).ok)) {
-                handler.post { toast("Press failed: Shizuku isn't running") }
+            if (!PointerPipe.motion(this, action, px, py)) {
+                handler.post { toast("Press failed: the pointer isn't running") }
             }
         }
     }
@@ -889,7 +986,7 @@ class OverlayService : AccessibilityService() {
         val py = y
         io.execute {
             try {
-                PointerPipe.motion(this, "MOVE", px, py) || Shell.motion("MOVE", px, py).ok
+                PointerPipe.motion(this, "MOVE", px, py)
             } finally {
                 moveInFlight.set(false)
             }
@@ -902,7 +999,7 @@ class OverlayService : AccessibilityService() {
         val from = (y - half).coerceIn(0, maxY)
         val to = (y + half).coerceIn(0, maxY)
         val column = x
-        press({ PointerPipe.swipe(this, column, from, column, to, 250) || Shell.swipe(column, from, column, to, 250).ok }) {
+        press({ PointerPipe.swipe(this, column, from, column, to, 250) }) {
             gesture(
                 Path().apply {
                     moveTo(column.toFloat(), from.toFloat())

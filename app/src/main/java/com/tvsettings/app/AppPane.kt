@@ -35,6 +35,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
@@ -47,6 +49,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.mutableStateListOf
 
 // ---------- Selected app pane ----------
 
@@ -63,7 +66,7 @@ fun AppDetailPane(
     val shizukuReady = shizukuState == ShizukuManager.State.READY
     var screenOffMs by remember { mutableLongStateOf(0L) }
     val hasLaunch = remember(app.packageName) {
-        context.packageManager.getLaunchIntentForPackage(app.packageName) != null
+        ActivityList.launchIntent(context, app.packageName) != null
     }
     val dreamUiAvailable = remember { AppActionController.dreamSettingsAvailable(context) }
     val canWrite = shizukuReady ||
@@ -152,7 +155,6 @@ fun AppDetailPane(
         var details by remember(app.packageName) { mutableStateOf<AppDetails?>(null) }
         var confirmPending by remember(app.packageName) { mutableStateOf<String?>(null) }
         var manifestText by remember(app.packageName) { mutableStateOf<String?>(null) }
-        var netBlocked by remember(app.packageName) { mutableStateOf(NetBlock.isBlocked(context, app.packageName)) }
         var usageAllowed by remember { mutableStateOf(false) }
         var usageStats by remember(app.packageName) { mutableStateOf<UsageInfo.Stats?>(null) }
         LaunchedEffect(app.packageName) {
@@ -170,6 +172,8 @@ fun AppDetailPane(
             }
         }
         var killOnBoost by remember(app.packageName) { mutableStateOf(BoostList.contains(context, app.packageName)) }
+        var hideImeHard by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) { hideImeHard = onIo { KeySettings.read(context, "show_ime_with_hard_keyboard") } == "0" }
         var dozeMode by remember(app.packageName) { mutableStateOf(Doze.mode(context, app.packageName)) }
         var backupPicking by remember(app.packageName) { mutableStateOf(false) }
         val secInfo = paneSections["Info"] ?: false
@@ -178,6 +182,7 @@ fun AppDetailPane(
         val secSignaturePerms = paneSections["SignaturePerms"] ?: false
         val secVpn = paneSections["Vpn"] ?: true
         val secA11y = paneSections["A11y"] ?: true
+        val secServices = paneSections["Services"] ?: true
         val secNotif = paneSections["Notif"] ?: true
         val secKbd = paneSections["Kbd"] ?: true
         val secDreams = paneSections["Dreams"] ?: true
@@ -186,10 +191,12 @@ fun AppDetailPane(
         var usageTick by remember { mutableIntStateOf(0) }
         LaunchedEffect(app.packageName, usageTick) { details = onIo { AppDetailsLoader.load(context, app.packageName) } }
         val live = UsageFeed.snapshot?.perPackage?.get(app.packageName)
-        val liveText = when {
+        // "not running" is a gray dot in the header, not text
+        val notRunning = shizukuReady && UsageFeed.snapshot != null && live == null
+        val liveText: String? = when {
             !shizukuReady -> context.getString(R.string.needs_shizuku)
             UsageFeed.snapshot == null -> context.getString(R.string.value_loading)
-            live == null -> context.getString(R.string.not_running)
+            live == null -> null
             else -> "${formatCpu(live.cpuPercent)}  \u00B7  ${formatKb(live.rssKb)}"
         }
         if (backupPicking) {
@@ -207,6 +214,7 @@ fun AppDetailPane(
                 onDismiss = { backupPicking = false },
             )
         }
+        manifestText?.let { text -> ManifestFlyout(text) { manifestText = null } }
         confirmPending?.let { what ->
             val pkg = app.packageName
             val (title, text, label) = when (what) {
@@ -248,7 +256,10 @@ fun AppDetailPane(
                             context.toast("Done")
                         } else {
                             val ok = onIo { (if (what == "data") Shell.clearData(pkg) else Shell.uninstallForUser(pkg)).ok }
-                            if (ok && what == "uninstall") AppEvents.removed = pkg
+                            if (ok && what == "uninstall") {
+                                AppEvents.removed = pkg
+                                AppEvents.reloadTick++ // the list reloads from the system, so a hidden system app drops out too
+                            }
                             context.toast(if (ok) "Done" else "Failed. Is Shizuku running?")
                         }
                     }
@@ -261,7 +272,17 @@ fun AppDetailPane(
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
 
-            item { SectionHeader(context.getString(R.string.section_actions), secActions, dot = if (app.isActive) Oled.okGreen else null, trailing = liveText) { paneSections["Actions"] = !secActions } }
+            item {
+                SectionHeader(
+                    context.getString(R.string.section_actions), secActions,
+                    dot = if (app.isActive) Oled.okGreen else if (notRunning) Oled.textSecondary else null, trailing = liveText,
+                    tag = {
+                        val tone = Debloat.toneColor(Debloat.infoFor(app.packageName)?.tone)
+                        if (app.isSystem) SystemTag(protectedTone(app.packageName, tone), compact = true)
+                        else UserTag(protectedTone(app.packageName, tone), compact = true)
+                    },
+                ) { paneSections["Actions"] = !secActions }
+            }
             if (secActions) {
             indentedItem {
                 QuickActionRow(buildList {
@@ -269,10 +290,10 @@ fun AppDetailPane(
                     add(QuickAction(context.getString(R.string.force_stop), AppIcons.Stop, shizukuReady) {
                         scope.launch {
                             if (AppActionController.forceStopApp(context, app.packageName)) {
-                                AppEvents.activeTick++
-                                // re-check: the system may restart it
+                                // re-check first (the system may restart it), then re-rank
                                 delay(300)
                                 app.isActive = onIo { app.packageName in AppActionController.runningPackages() }
+                                AppEvents.activeTick++
                             }
                         }
                     })
@@ -297,6 +318,10 @@ fun AppDetailPane(
                         (usageStats?.let { if (it.lastUsed > 0) formatDateTime(it.lastUsed) else context.getString(R.string.usage_never) } ?: ""))
                     add(context.getString(R.string.usage_stats) to
                         (usageStats?.let { context.getString(R.string.usage_today_week, formatUsage(context, it.todayMs), formatUsage(context, it.weekMs)) } ?: ""))
+                    add(context.getString(R.string.usage_running) to
+                        (usageStats?.let { context.getString(R.string.usage_today_week, formatUsage(context, it.runTodayMs), formatUsage(context, it.runWeekMs)) } ?: ""))
+                    add(context.getString(R.string.usage_network) to
+                        (usageStats?.let { context.getString(R.string.usage_today_week, formatBytes(context, it.netTodayBytes), formatBytes(context, it.netWeekBytes)) } ?: ""))
                 } else {
                     add(context.getString(R.string.usage_stats) to context.getString(R.string.usage_needs_access))
                 }
@@ -325,8 +350,8 @@ fun AppDetailPane(
             }
             if (!sizesShown) details?.let { d ->
                 if (d.needsUsageAccess) {
-                    indentedItem {
-                        ActionRow(context.getString(R.string.allow_usage_access_for_sizes), Icons.Default.Info, enabled = shizukuReady) {
+                    lazyRows("usage") {
+                        action(R.string.allow_usage_access_for_sizes, Icons.Default.Info, enabled = shizukuReady) {
                             // this app's own app-op: set on the system screen (writing it here restarts the app)
                             context.startActivity(android.content.Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                         }
@@ -335,10 +360,7 @@ fun AppDetailPane(
                     indentedItem { StatRow(context.getString(R.string.size), context.getString(R.string.not_available)) }
                 }
             }
-            if (app.isSystem && app.isEnabled) indentedItem {
-                Text(context.getString(R.string.disable_system_app_warning), color = Oled.textSecondary, fontSize = 10.sp,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp))
-            }
+            if (app.isSystem && app.isEnabled) lazyRows("warn") { note(context.getString(R.string.disable_system_app_warning)) }
             // always shown, not inside a group
             indentedItem {
                 QuickActionRow(buildList {
@@ -352,51 +374,31 @@ fun AppDetailPane(
                     add(QuickAction(context.getString(R.string.backup_apk), AppIcons.Backup, shizukuReady) { backupPicking = true })
                 })
             }
-            // the expanded manifest, five lines a group so it scrolls inside the viewport
-            manifestText?.lines()?.chunked(5)?.forEach { chunk ->
-                indentedItem { TextChunk(chunk, onClick = toggleManifest) }
-            }
             }
             if (app.isVpn) {
                 item { SectionHeader(context.getString(R.string.section_vpn), secVpn) { paneSections["Vpn"] = !secVpn } }
-                if (secVpn) {
-                indentedToggleItems(
-                    listOf(
-                        ToggleSpec(
-                            "vpn_permission", R.string.vpn_permission, app.vpnPermission,
-                            subtitleRes = R.string.vpn_permission_subtitle,
-                            enabled = canWrite,
-                        ) { want ->
-                            scope.launch {
-                                val ok = onIo { ServiceSettings.setVpnPermission(app.packageName, want) }
-                                if (!ok) context.toast("Couldn't change the VPN permission")
-                                app.vpnPermission = onIo { ServiceSettings.vpnAllowed(app.packageName) } == true
-                            }
-                        },
-                        ToggleSpec(
-                            "always_on_vpn", R.string.always_on_vpn, app.alwaysOnVpn,
-                            subtitleRes = R.string.always_on_vpn_subtitle,
-                            enabled = canWrite,
-                        ) { want ->
-                            scope.launch {
-                                val ok = onIo { ServiceSettings.setAlwaysOnVpn(context, app.packageName, want) }
-                                if (!ok) context.toast("Couldn't change always-on VPN")
-                                app.alwaysOnVpn = onIo { ServiceSettings.alwaysOnVpnApp(context) } == app.packageName
-                            }
-                        },
-                        ToggleSpec(
-                            "vpn_lockdown", R.string.block_without_vpn, app.vpnLockdown,
-                            subtitleRes = R.string.block_without_vpn_subtitle,
-                            enabled = canWrite && app.alwaysOnVpn,
-                        ) { want ->
-                            scope.launch {
-                                val ok = onIo { ServiceSettings.setAlwaysOnVpnLockdown(context, want) }
-                                if (!ok) context.toast("Couldn't change lockdown")
-                                app.vpnLockdown = onIo { ServiceSettings.alwaysOnVpnLockdown(context) }
-                            }
-                        },
-                    )
-                )
+                if (secVpn) lazyRows("vpn") {
+                    toggle(R.string.vpn_permission, app.vpnPermission, R.string.vpn_permission_subtitle, enabled = canWrite) { want ->
+                        scope.launch {
+                            val ok = onIo { ServiceSettings.setVpnPermission(app.packageName, want) }
+                            if (!ok) context.toast("Couldn't change the VPN permission")
+                            app.vpnPermission = onIo { ServiceSettings.vpnAllowed(app.packageName) } == true
+                        }
+                    }
+                    toggle(R.string.always_on_vpn, app.alwaysOnVpn, R.string.always_on_vpn_subtitle, enabled = canWrite) { want ->
+                        scope.launch {
+                            val ok = onIo { ServiceSettings.setAlwaysOnVpn(context, app.packageName, want) }
+                            if (!ok) context.toast("Couldn't change always-on VPN")
+                            app.alwaysOnVpn = onIo { ServiceSettings.alwaysOnVpnApp(context) } == app.packageName
+                        }
+                    }
+                    toggle(R.string.block_without_vpn, app.vpnLockdown, R.string.block_without_vpn_subtitle, enabled = canWrite && app.alwaysOnVpn) { want ->
+                        scope.launch {
+                            val ok = onIo { ServiceSettings.setAlwaysOnVpnLockdown(context, want) }
+                            if (!ok) context.toast("Couldn't change lockdown")
+                            app.vpnLockdown = onIo { ServiceSettings.alwaysOnVpnLockdown(context) }
+                        }
+                    }
                 }
             }
 
@@ -453,6 +455,17 @@ fun AppDetailPane(
                     }
                 }
             }
+                indentedItem {
+                    ToggleRow(
+                        context.getString(R.string.label_hide_ime_hard),
+                        hideImeHard,
+                        subtitle = context.getString(R.string.subtitle_hide_ime_hard),
+                        enabled = canWrite,
+                    ) { want ->
+                        hideImeHard = want
+                        scope.launch { onIo { Shell.settingsPut("secure", "show_ime_with_hard_keyboard", if (want) "0" else "1") } }
+                    }
+                }
                 }
             }
 
@@ -477,7 +490,7 @@ fun AppDetailPane(
                 }
                 if (dreamUiAvailable) {
                     // prefer the system screen for timeouts
-                    indentedItem { ActionRow(context.getString(R.string.screensaver_settings), Icons.Default.Settings) { AppActionController.openDreamSettings(context) } }
+                    lazyRows("dreamUi") { action(R.string.screensaver_settings, Icons.Default.Settings) { AppActionController.openDreamSettings(context) } }
                 } else {
                     indentedItem {
                         val base = listOf(
@@ -513,39 +526,18 @@ fun AppDetailPane(
 
             item { SectionHeader(context.getString(R.string.section_permissions), secPerms) { paneSections["Perms"] = !secPerms } }
             if (secPerms) {
-                indentedItem {
-                    ToggleRow(
-                        context.getString(R.string.label_block_network),
-                        netBlocked,
-                        subtitle = context.getString(R.string.subtitle_block_network),
-                        enabled = shizukuReady,
-                    ) { want ->
-                        netBlocked = want
-                        scope.launch { if (!onIo { NetBlock.set(context, app.packageName, want) }) netBlocked = !want }
-                    }
-                }
-                indentedItem {
-                    ToggleRow(
-                        context.getString(R.string.label_boost_kill),
-                        killOnBoost,
-                        subtitle = context.getString(R.string.subtitle_boost_kill),
-                        enabled = true,
-                    ) { want ->
-                        killOnBoost = want
-                        BoostList.set(context, app.packageName, want)
-                    }
-                }
-                indentedItem {
-                    DropdownRow(
-                        label = context.getString(R.string.label_doze),
-                        options = listOf(
+                lazyRows("perms") {
+                    action(R.string.open_app_info, AppIcons.ExternalLink) { AppActionController.openAppInfo(context, app.packageName) }
+                    choice(
+                        R.string.label_doze,
+                        listOf(
                             Doze.NORMAL to context.getString(R.string.doze_normal),
                             Doze.EXIT to context.getString(R.string.doze_exit),
-                    Doze.RESTRICT to context.getString(R.string.doze_restrict),
+                            Doze.RESTRICT to context.getString(R.string.doze_restrict),
                             Doze.IDLE to context.getString(R.string.doze_idle),
                         ),
                         // what the system says wins over what was saved
-                        selectedId = if (app.idleWhitelisted) Doze.IDLE else if (dozeMode == Doze.IDLE) Doze.NORMAL else dozeMode,
+                        if (app.idleWhitelisted) Doze.IDLE else if (dozeMode == Doze.IDLE) Doze.NORMAL else dozeMode,
                         enabled = shizukuReady && !app.idleSystem,
                     ) { id ->
                         dozeMode = id
@@ -554,42 +546,24 @@ fun AppDetailPane(
                             app.idleWhitelisted = context.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName)
                         }
                     }
-                }
-                indentedToggleItems(buildList {
-                    add(ToggleSpec(
-                        "notifications",
-                        R.string.app_notifications,
-                        app.notificationsAllowed,
-                        subtitleRes = R.string.app_notifications_subtitle,
-                        enabled = shizukuReady,
-                    ) { want ->
+                    toggle(R.string.label_boost_kill, killOnBoost, R.string.subtitle_boost_kill) { want ->
+                        killOnBoost = want
+                        BoostList.set(context, app.packageName, want)
+                    }
+                    toggle(R.string.app_notifications, app.notificationsAllowed, R.string.app_notifications_subtitle, enabled = shizukuReady) { want ->
                         scope.launch {
                             val ok = onIo { AppInspector.setNotifications(app.packageName, want) }
-                            if (ok) {
-                                app.notificationsAllowed = want
-                            } else {
-                                context.toast("Couldn't change notifications")
-                            }
+                            if (ok) app.notificationsAllowed = want else context.toast("Couldn't change notifications")
                         }
-                    })
-                    if (Build.VERSION.SDK_INT >= 30) add(ToggleSpec(
-                        "auto_revoke_permissions",
-                        R.string.auto_revoke_permissions,
-                        app.autoRevokePerms,
-                        subtitleRes = R.string.auto_revoke_permissions_subtitle,
-                        enabled = shizukuReady,
-                    ) { want ->
+                    }
+                    if (Build.VERSION.SDK_INT >= 30) toggle(R.string.auto_revoke_permissions, app.autoRevokePerms, R.string.auto_revoke_permissions_subtitle, enabled = shizukuReady) { want ->
                         scope.launch {
                             val ok = onIo { AppInspector.setAutoRevoke(app.packageName, want) }
-                            if (ok) {
-                                app.autoRevokePerms = want
-                            } else {
-                                context.toast("Couldn't change auto revoke")
-                            }
+                            if (ok) app.autoRevokePerms = want else context.toast("Couldn't change auto revoke")
                         }
-                    })
+                    }
                     if (app.isLauncher) {
-                        add(ToggleSpec("default_launcher", R.string.default_launcher, app.defaultLauncher, enabled = shizukuReady) { want ->
+                        toggle(R.string.default_launcher, app.defaultLauncher, enabled = shizukuReady) { want ->
                             scope.launch {
                                 val change = AppActionController.setDefaultLauncher(context, app.packageName, want)
                                 if (change.success) {
@@ -597,20 +571,14 @@ fun AppDetailPane(
                                     app.defaultLauncher = change.pinnedPackage == app.packageName
                                 }
                             }
-                        })
-                        add(ToggleSpec(
-                            "app_bind_widgets",
-                            R.string.app_bind_widgets,
-                            app.appBindWidgets,
-                            subtitleRes = R.string.app_bind_widgets_subtitle,
-                            enabled = shizukuReady,
-                        ) { want ->
+                        }
+                        toggle(R.string.app_bind_widgets, app.appBindWidgets, R.string.app_bind_widgets_subtitle, enabled = shizukuReady) { want ->
                             scope.launch { app.appBindWidgets = AppActionController.setWidgetBind(context, app.packageName, want) }
-                        })
+                        }
                     }
-                })
+                }
 
-            indentedItems(app.permissions.filter { it.kind == "runtime" || it.kind == "appop" || it.kind == "development" }, key = { "perm:" + it.name }) { perm ->
+            indentedItems(app.permissions.filter { (it.kind == "runtime" && it.name != "android.permission.POST_NOTIFICATIONS") || it.kind == "development" || (it.kind == "appop" && app.permissions.none { p -> p.kind == "runtime" && p.name.substringAfterLast('.') == it.name }) }, key = { "perm:" + it.name }) { perm ->
                 if (perm.kind == "appwidget") {
                     ToggleRow(perm.label, perm.granted, subtitle = perm.description, enabled = shizukuReady) { want ->
                         scope.launch { onIo { Shell.widgetBind(app.packageName, want) } }
@@ -625,7 +593,12 @@ fun AppDetailPane(
                     focusableWhenDisabled = true,
                 ) { want ->
                     scope.launch {
-                        val ok = onIo { AppInspector.setPermission(app.packageName, perm.name, want) }
+                        // the permission and its app-op are one switch: the op is set along with it
+                        val ok = onIo {
+                            AppInspector.setPermission(app.packageName, perm.name, want) &&
+                                (app.appOps.firstOrNull { it.op == perm.name.substringAfterLast('.') }
+                                    ?.let { AppInspector.setAppOp(app.packageName, it, if (want) "allow" else "ignore") } ?: true)
+                        }
                         if (!ok) {
                             context.toast("Couldn't ${if (want) "grant" else "revoke"} ${perm.label}")
                         }
@@ -683,9 +656,20 @@ fun AppDetailPane(
 
             // auto revoke and notifications have their own toggles
             val shownOps = app.appOps.filter { it.op != AppInspector.AUTO_REVOKE_OP && it.op != AppInspector.NOTIFICATIONS_OP }
-            if (shownOps.isNotEmpty()) {
+            val opPerms = app.permissions.filter { it.kind == "appop" }
+            if (shownOps.isNotEmpty() || opPerms.isNotEmpty()) {
                 item { SectionHeader(context.getString(R.string.section_appops), secOps) { paneSections["Ops"] = !secOps } }
                 if (secOps) {
+            // without Shizuku the modes can't be read: every app op the app declares is listed, disabled
+            if (!shizukuReady) indentedItems(opPerms, key = { "opperm:" + it.name }) { perm ->
+                DropdownRow(
+                    label = perm.label,
+                    options = AppInspector.APP_OP_MODES,
+                    selectedId = "",
+                    subtitle = "Needs Shizuku to read or change",
+                    enabled = false,
+                ) { }
+            }
             indentedItems(shownOps, key = { "op:" + it.uidMode + ":" + it.op }) { op ->
                 DropdownRow(
                     label = op.label,
@@ -710,15 +694,12 @@ fun AppDetailPane(
             if (allActivities.isNotEmpty()) {
                 item { SectionHeader(context.getString(R.string.section_activities), secActs) { paneSections["Acts"] = !secActs } }
                 if (secActs) {
-            indentedToggleItems(listOf(ToggleSpec(
-                "show_unexported_activities",
-                R.string.show_unexported_activities,
-                showUnexported,
-                subtitleRes = R.string.show_unexported_activities_subtitle,
-            ) { want ->
-                showUnexported = want
-                ActivityPrefs.setShowUnexported(context, want)
-            }))
+            lazyRows("acts") {
+                toggle(R.string.show_unexported_activities, showUnexported, R.string.show_unexported_activities_subtitle) { want ->
+                    showUnexported = want
+                    ActivityPrefs.setShowUnexported(context, want)
+                }
+            }
             indentedItems(activities, key = { "act:" + it.className }) { act ->
                 ActivityRow(
                     pkg = app.packageName,
@@ -738,5 +719,9 @@ fun AppDetailPane(
 }
 
 // "2h 05m" for a duration in milliseconds
+@Composable
+private fun protectedTone(pkg: String, debloat: Color): Color =
+    if (Debloat.infoFor(pkg) == null && ProtectedApps.isMarked(LocalContext.current, pkg)) Color(0xFFE53935) else debloat
+
 private fun formatUsage(context: Context, ms: Long): String =
     context.getString(R.string.usage_duration, ms / 3_600_000L, (ms / 60_000L) % 60)

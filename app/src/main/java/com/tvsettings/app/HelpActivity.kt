@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,6 +43,18 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class HelpActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -57,7 +70,10 @@ class HelpActivity : ComponentActivity() {
 @Composable
 fun HelpScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    val licences = remember { Licences.load(context) }
+    // Loaded while the screen is open; the state (and the texts) go when it closes
+    val licences by produceState(initialValue = emptyList<Licences.Licence>(), context) {
+        value = withContext(Dispatchers.IO) { Licences.load(context) }
+    }
     val open = remember { mutableStateMapOf<String, Boolean>() }
     Column(
         modifier = Modifier.fillMaxSize().background(Oled.background).padding(14.dp),
@@ -87,16 +103,17 @@ fun HelpScreen(onBack: () -> Unit) {
                 licences.forEach { licence ->
                     val isOpen = open[licence.title] == true
                     indentedItem {
-                        LicenceHeader(licence, isOpen) { open[licence.title] = !isOpen }
+                        LicenceHeader(licence, isOpen, licence.url) { open[licence.title] = !isOpen }
                     }
                     if (isOpen) {
-                        licence.url?.let { url ->
-                            indentedItem {
-                                Box(modifier = Modifier.padding(start = 12.dp)) { ActionRow(stringResource(R.string.lic_repo), AppIcons.ExternalLink) { openUrl(context, url) } }
+                        indentedItem {
+                            Box(modifier = Modifier.padding(start = 12.dp)) {
+                                ScrollBox(maxHeight = 180.dp) {
+                                    licence.paragraphs.forEach { p ->
+                                        Text(p, color = Oled.textSecondary, fontSize = 11.sp, lineHeight = 14.sp, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+                                    }
+                                }
                             }
-                        }
-                        indentedItems(licence.paragraphs.indices.toList(), key = { "${licence.title}:$it" }) { i ->
-                            Box(modifier = Modifier.padding(start = 12.dp)) { FocusableParagraph(licence.paragraphs[i]) }
                         }
                     }
                     indentedItem { Spacer(modifier = Modifier.height(8.dp)) }
@@ -106,18 +123,27 @@ fun HelpScreen(onBack: () -> Unit) {
     }
 }
 
-// The header of one licence entry: its name, its copyright, and a chevron
+// The header of one licence entry: its name, its copyright, the repository icon (when it has one) and a chevron
 @Composable
-fun LicenceHeader(licence: Licences.Licence, isOpen: Boolean, onToggle: () -> Unit) {
+fun LicenceHeader(licence: Licences.Licence, isOpen: Boolean, repoUrl: String?, onToggle: () -> Unit) {
+    val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val shape = RoundedCornerShape(8.dp)
+    val headerRequester = remember { FocusRequester() }
+    val iconRequester = remember { FocusRequester() }
+    var iconFocused by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .focusRequester(headerRequester)
+            // right moves to the repository icon; the icon's own left moves back here
+            .onPreviewKeyEvent { e ->
+                if (repoUrl != null && e.type == KeyEventType.KeyDown && e.key == Key.DirectionRight) { iconRequester.requestFocus(); true } else false
+            }
             .background(if (focused) Oled.rowFocused else Oled.row, shape)
             .focusable(interactionSource = interaction)
-            .keyDownClick { onToggle() }
+            .keyDownClick(!iconFocused) { onToggle() }
             .clickable(interactionSource = interaction, indication = null) { onToggle() }
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -125,6 +151,18 @@ fun LicenceHeader(licence: Licences.Licence, isOpen: Boolean, onToggle: () -> Un
         Column(modifier = Modifier.weight(1f)) {
             Text(licence.title, color = Oled.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             licence.copyright?.let { Text(it, color = Oled.textSecondary, fontSize = 10.sp, lineHeight = 12.sp) }
+        }
+        repoUrl?.let { url ->
+            CompactIconButton(
+                AppIcons.ExternalLink, stringResource(R.string.lic_repo), container = Color.Transparent,
+                modifier = Modifier
+                    .focusRequester(iconRequester)
+                    .onFocusChanged { iconFocused = it.isFocused }
+                    .onPreviewKeyEvent { e ->
+                        if (e.type == KeyEventType.KeyDown && e.key == Key.DirectionLeft) { headerRequester.requestFocus(); true } else false
+                    },
+            ) { openUrl(context, url) }
+            Spacer(modifier = Modifier.width(6.dp))
         }
         Icon(
             if (isOpen) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
