@@ -23,7 +23,7 @@ object Booster {
             val marked = listed - self
             AppLog.d("boost", "stopping ${marked.size} marked")
             val stopped = marked.count { pkg ->
-                Shell.forceStop(pkg).ok || Shell.batch(listOf(Shell.Cmd.kill(pkg))).ok
+                Shell.forceStop(pkg).clean || Shell.batch(listOf(Shell.Cmd.kill(pkg))).ok
             }
             val caches = if (Caches.clearOnBoost(context)) Caches.clear(context) else null
             Thread.sleep(3000)   // the freed memory shows a little after the trim
