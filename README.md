@@ -6,6 +6,8 @@ Per-app control and hidden settings for Fire TV and Android TV, built with Jetpa
 - **How to install:** see [INSTALL.md](INSTALL.md) for a step-by-step guide.
 - **Shizuku:** features marked * need [Shizuku](https://shizuku.rikka.app/) running.
 
+![Preview](screenshots/preview.png)
+
 ## Build
 
     gradle :app:assembleRelease
